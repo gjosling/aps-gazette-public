@@ -321,6 +321,36 @@ def run():
         df = df[~test_mask].copy()
         print(f"Filtered {n_test} 'Department of Testing' test notices")
 
+    # ── First-gazetted date ───────────────────────────────────────────────────────
+    #
+    # gazette_date records the issue the surviving row was taken from. Because the
+    # dedup below keeps the weekly row over the daily one, that is not the date the
+    # vacancy was first notified: a role advertised in Monday's daily carries
+    # Thursday's weekly date, and one advertised on a Friday carries the *following*
+    # Thursday. Over the corpus that moves roughly two-thirds of release rows a few
+    # days later and lands nearly all of them on a Thursday, so any weekday- or
+    # week-resolution series built on gazette_date reflects the dedup rather than
+    # agency behaviour. It also understates the gap to closing_date by about two days.
+    #
+    # first_gazetted_date keeps the earliest issue a vacancy_no appears in, so both
+    # the provenance date and the notification date survive. The gazette preamble
+    # makes the first date the operative one: publication "establishes the date the
+    # vacancy was notified in the Gazette for the purpose of 25(1)(b) of the
+    # Australian Public Service Commissioners Directions 2022".
+    #
+    # Derived here, before the dedup, while every appearance is still present.
+    # Identity is vacancy_no — the same assumption the year-boundary collapse below
+    # already relies on. Left-censored at the start of coverage: a vacancy first
+    # gazetted before January 2020 shows its earliest in-coverage issue.
+
+    df['first_gazetted_date'] = (
+        df.groupby('vacancy_no')['gazette_date'].transform('min')
+          .fillna(df['gazette_date'])          # vacancy_no null -> its own issue date
+    )
+    n_multi = int((df['first_gazetted_date'] < df['gazette_date']).sum())
+    print(f"first_gazetted_date: derived ({n_multi:,} of {len(df):,} rows "
+          f"re-published after first appearing)")
+
     # ── Dedup: drop daily notices where a weekly version exists ───────────────────
     #
     # Daily gazettes repost the same vacancy notices as weekly gazettes but the
@@ -353,7 +383,14 @@ def run():
     # ── gazette_date: strip time component ───────────────────────────────────────
 
     df['gazette_date'] = pd.to_datetime(df['gazette_date']).dt.date
-    print("gazette_date: converted to date")
+    df['first_gazetted_date'] = pd.to_datetime(df['first_gazetted_date']).dt.date
+    print("gazette_date, first_gazetted_date: converted to date")
+
+    # Keep first_gazetted_date beside the date it qualifies.
+    if 'gazette_date' in df.columns:
+        cols = [c for c in df.columns if c != 'first_gazetted_date']
+        cols.insert(cols.index('gazette_date') + 1, 'first_gazetted_date')
+        df = df[cols]
 
     # ── Affirmative-measures linkage ──────────────────────────────────────────────
 

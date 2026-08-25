@@ -56,7 +56,8 @@ published versions were not archived and are not recoverable.
 | Column | Type | Description |
 |--------|------|-------------|
 | `gazette_id` | string | Gazette issue identifier (e.g. `PS1`, `PS23`). Resets to 1 each January, so not unique across years. |
-| `gazette_date` | date | Date of the gazette issue. |
+| `gazette_date` | date | Date of the gazette issue **this row was taken from** — not necessarily the day the vacancy was first advertised. Because daily rows are dropped in favour of their weekly counterpart (see [Daily vs. weekly deduplication](#daily-vs-weekly-deduplication)), nearly all rows carry a Thursday date and roughly two-thirds are dated later than the day the vacancy first appeared in the gazette. **Use `first_gazetted_date` for any time-series, weekday, or time-to-close analysis.** |
+| `first_gazetted_date` | date | Earliest gazette issue date on which this `vacancy_no` appeared, across daily and weekly gazettes, computed before deduplication. This is the date the vacancy was notified for the purpose of s25(1)(b) of the Australian Public Service Commissioners Directions 2022. Never later than `gazette_date`, and equal to it where the vacancy first appeared in the issue the row was taken from. Left-censored at the start of coverage: a vacancy first advertised before January 2020 shows its earliest in-coverage issue. |
 | `gazette_type` | string | Source gazette type. Values: `vacancy_only` (post-2023 split format), `combined` (pre-2023 combined format), `daily`. Weekly outcome notices (a separate gazette type published post-2023 covering appointment and promotion outcomes) are not included in this dataset. Where the same vacancy appears in both a daily and a weekly gazette, the weekly row is kept and the daily row is dropped (weekly PDFs produce better structural parsing). Daily-only notices are retained. |
 | `vacancy_no` | string | Vacancy notice number as printed in the gazette (e.g. `VN-0752493`). Not guaranteed unique: the same `VN-` number can appear in both `vacancy_only` and `daily` gazettes for the same notice, and PS52/PS2 at year boundaries can reuse numbers across years. |
 
@@ -369,6 +370,30 @@ The APSC reposts weekly vacancy notices in daily gazettes. `06_build_release.py`
 
 Daily-only notices (456 rows as of July 2026) were spot-checked against subsequent weekly gazettes to confirm they are genuine daily-only publications, not weekly-parse misses: 5/5 sampled notices were absent from the following two weeklies (verified 2026-07-06).
 
+#### Effect on dates
+
+Dropping the daily row discards the day the vacancy was first advertised. A role
+published in Monday's daily survives carrying Thursday's weekly date; one published on
+a Friday survives carrying the following Thursday's, six days later.
+
+The effect is structural rather than marginal. Roughly two-thirds of release rows are
+dated later than the day the vacancy first appeared — typically by a few days, and by
+up to three weeks in the tail — and nearly every `gazette_date` in the dataset falls on
+a Thursday. `first_gazetted_date` spreads across all five weekdays, as the underlying
+advertising does.
+
+Two consequences for analysis:
+
+- Weekday and daily-resolution series built on `gazette_date` are artefacts of the
+  deduplication, not of agency behaviour. Weekly series are affected too: rows first
+  advertised on a Friday — a substantial share of the dataset — are attributed to the
+  following week.
+- Time-to-close is understated, by roughly two days on average. A number of rows
+  show an application window of three days or less that was in fact considerably longer.
+
+`first_gazetted_date` records the unshifted date. `gazette_date` is retained unchanged
+as the provenance of the surviving row.
+
 ### salary_min / salary_max nulls
 
 Salary is absent or non-standard for some rows (e.g. "negotiable", "to be advised", or salary listed only in the description). The raw `salary` string is preserved; `salary_min` / `salary_max` are null.
@@ -395,13 +420,24 @@ Additional rows are nulled by post-processing guards in `03_normalise.py`:
 
 ### closing_date before gazette_date
 
-Some rows have `closing_date` before `gazette_date`. These are **not parse errors.** They represent real APS gazette patterns:
+Some rows have `closing_date` before `gazette_date`. **Most of these are an artefact
+of deduplication, not a gazette pattern** — measure against `first_gazetted_date`
+instead and the large majority disappear. Those rows were advertised before their
+closing date; the dataset simply recorded the later weekly issue.
 
-- **−1 to −3 days:** The gazette publishes Thursdays; many roles are simultaneously listed on APSJobs or agency sites with a Wednesday/Tuesday closing. The gazette post is the formal republication after the closing has technically passed.
-- **−4 to −25 days:** Re-advertisements where the original closing date was preserved, or expressions of interest with non-standard timelines.
-- **−39 to −91 days:** Re-posts of older notices where the original closing date was not updated.
+> Prior versions of this document explained the −1 to −3 day cases as roles listed on
+> APSJobs with a Wednesday/Tuesday closing, with the gazette post being "the formal
+> republication after the closing has technically passed." That explanation was wrong.
+> Those rows are the deduplication shift described above.
 
-Do not treat `closing_date < gazette_date` as a data quality flag for these rows. Filter by `gazette_type` or `closing_date` as appropriate for your analysis.
+The minority that remain negative against `first_gazetted_date` are genuine and are
+**not parse errors:**
+
+- **Re-advertisements** where the original closing date was preserved, or expressions
+  of interest with non-standard timelines.
+- **Re-posts of older notices** where the closing date was never updated.
+
+Do not treat `closing_date < first_gazetted_date` as a data quality flag for those rows.
 
 One genuine outlier (VN-0733046, gazette 2023-11-09, closing 2018-10-19, gap −1,847 days) was caused by a "Closing Date:" reference in description text being mistakenly picked up. `closing_date` is nulled for this row; `closing_date_raw` is preserved.
 

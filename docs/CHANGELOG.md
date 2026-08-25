@@ -13,6 +13,24 @@ dataset-version bump.
 - **2026-07-06** — Build-time validation suite added; releases can no longer
   publish with failing checks.
 
+## 1.8.0 — 2026-08-26
+- **Added:** `first_gazetted_date` — the earliest gazette issue on which a `vacancy_no`
+  appeared, across daily and weekly gazettes, computed in `06_build_release.py` before
+  deduplication. `gazette_date` records the issue the surviving row came from, which
+  after dedup is the weekly rather than the daily the vacancy first ran in: **60,386 of
+  87,801 rows (68.8%)** are dated later than the day the vacancy first appeared,
+  by a median 3 days,
+  and **99.6%** of `gazette_date` values fall on a Thursday. Weekday and daily-resolution
+  series built on `gazette_date` therefore measure the deduplication, not agency
+  behaviour, and weekly series misattribute the ~22% of rows first gazetted on a Friday
+  to the following week. `gazette_date` is unchanged; no existing value moves.
+- **Fixed (documentation):** the data dictionary's "closing_date before gazette_date"
+  section explained the −1 to −3 day cases as gazette republication after a closing had
+  passed. That was wrong — they are the deduplication shift. Measured against
+  `first_gazetted_date`, 47 of the 76 negative rows are not negative at all; only 29 are
+  genuine. Mean time-to-close was likewise understated at 13.60 days against a true 15.89.
+  No data changed; the explanation did.
+
 ## 1.7.0 — 2026-07-14
 - **Changed:** `description_clean` method `2026-07-v3`, fixing two signal-loss bugs.
   A fused inline section header (e.g. "About the Role We have a number of roles
