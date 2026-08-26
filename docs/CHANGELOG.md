@@ -13,6 +13,44 @@ dataset-version bump.
 - **2026-07-06** — Build-time validation suite added; releases can no longer
   publish with failing checks.
 
+## 1.9.0 — 2026-08-26
+- **Fixed:** version 1.8.0, published 2026-08-25 22:06 UTC, contained **87,801 rows —
+  694 fewer than the 88,495 published on 21 August**. Five weeks of gazette notices
+  (27 July – 21 August 2026) were absent from it. The cause was a local pipeline run
+  pushed from a working copy whose state was five weeks stale: `r2_sync.py push`
+  compares local and remote checksums to decide whether bytes differ, but has no
+  notion of which side is newer, so the stale local `manifest.csv`, `parse_log.csv`
+  and raw parquet overwrote the newer CI-built state, and the release was rebuilt and
+  published from the truncated corpus. The build-time validation suite did not catch
+  it; `min_release_rows` is 87,000, which 87,801 clears. A staleness guard on push and
+  a row-count ratchet in validation are planned to prevent recurrence; neither is
+  built yet.
+- **Withdrawn:** 1.8.0 should not be treated as a usable release. It was live for
+  roughly 14 hours, and the artefact still carrying that version string on R2 is the
+  truncated build rather than what 1.8.0 was meant to denote, so anyone who pulled the
+  dataset in that window holds a copy missing 694 rows with nothing in the version to
+  indicate it. `snapshots/aps_gazette_vacancies-20260825.parquet` keeps it as a
+  record; re-pull at 1.9.0.
+- **Corrected:** rebuilt from the full corpus to 88,587 rows, checked against the
+  21 August release (`snapshots/aps_gazette_vacancies-20260821.parquet`) as a strict
+  superset on `vacancy_no` with zero losses, so every vacancy published on 21 August
+  is present. The 92 additions are the 24, 25 and 26 August daily gazettes (45, 24 and
+  23 notices) and nothing else.
+- **Changed:** `description_clean` differs on 143 of the 88,495 rows common to both
+  releases (0.16%). The changes span 2023-Q2 to 2026-Q3 rather than only recent
+  quarters, and mostly restore text: 106 rows are longer, 37 shorter, median change
+  +120 characters. Services Australia (60), the Federal Court (46) and Home Affairs
+  (27) account for most of them. This is expected rather than a defect — boilerplate
+  sentences qualify per quarterly bin but apply corpus-wide, so a sentence clearing
+  the threshold in any one bin is stripped from that agency's ads in every year, and
+  appending new ads can change stripping retroactively across the whole history. The
+  method version is unchanged (`2026-07-v3`) and raw `description` is unaffected. See
+  the data dictionary's `description_clean` method note.
+- **Unchanged:** no other derived column moved. Across all 88,495 common rows,
+  `job_family`, `job_family_confidence`, `posting_group_id`, `posting_kind`,
+  `agency_canonical`, `classification_code` and `is_affirmative_measure` are identical
+  to the 21 August release.
+
 ## 1.8.0 — 2026-08-26
 - **Added:** `first_gazetted_date` — the earliest gazette issue on which a `vacancy_no`
   appeared, across daily and weekly gazettes, computed in `06_build_release.py` before
