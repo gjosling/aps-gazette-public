@@ -54,13 +54,15 @@ Required environment variables:
 Usage:
     python pipeline/r2_sync.py pull [--dry-run]
     python pipeline/r2_sync.py push-pdfs [--dry-run]
-    python pipeline/r2_sync.py push [--dry-run]
+    python pipeline/r2_sync.py push [--dry-run] [--force-stale]
     python pipeline/r2_sync.py pull-pdfs [--dry-run]
 """
 
 import argparse
 import hashlib
+import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -241,7 +243,141 @@ def pull_pdfs(dry_run: bool = False) -> None:
     print("Pull PDFs complete.")
 
 
-def push(dry_run: bool = False) -> None:
+
+# ── Publish guard ──────────────────────────────────────────────────────────────
+#
+# On 2026-08-25 a local pipeline run published a release built from a corpus five
+# weeks stale, dropping 694 rows that had already been published. Nothing caught
+# it: the build-side floor (min_release_rows) was a hand-maintained 87,000 that
+# the truncated 87,801-row build cleared comfortably.
+#
+# The guard below runs live against R2 immediately before any push. Its authority
+# is deliberately NOT parse_log.csv or any other object push writes — after a bad
+# push those agree with local and the check passes silently, which is precisely
+# how the incident stayed invisible. Both watermarks below are things this action
+# cannot lower:
+#
+#   Snapshot watermark  highest row_count among recent dated release snapshots.
+#                       push overwrites only the CURRENT day's snapshot, so every
+#                       earlier date is immutable. Read the MAX, never the latest
+#                       — on 2026-08-25 the latest read 87,801 for fourteen hours
+#                       while the max correctly stood at 88,495.
+#   Corpus watermark    max gazette date across the pdfs/ archive. push never
+#                       writes pdfs/, and push-pdfs only ever adds, so it rises
+#                       monotonically.
+#
+# They fail differently and are both worth having: a build that gains rows in one
+# period while silently losing another can clear the snapshot watermark, and the
+# corpus watermark catches exactly that.
+
+SNAPSHOT_WINDOW = 12   # dated snapshots consulted; see _snapshot_watermark
+
+_MONTHS = {m: i for i, m in enumerate(
+    ["January", "February", "March", "April", "May", "June", "July",
+     "August", "September", "October", "November", "December"], 1)}
+_PDF_DATE_RE = re.compile(r"(\d{2}) (\w+) (\d{4})\.pdf$")
+
+
+def _list_keys(s3, bucket: str, prefix: str) -> list:
+    keys, token = [], None
+    while True:
+        kw = {"Bucket": bucket, "Prefix": prefix, "MaxKeys": 1000}
+        if token:
+            kw["ContinuationToken"] = token
+        resp = s3.list_objects_v2(**kw)
+        keys += [o["Key"] for o in resp.get("Contents", [])]
+        if not resp.get("IsTruncated"):
+            break
+        token = resp["NextContinuationToken"]
+    return keys
+
+
+def _snapshot_watermark(s3, bucket: str, window: int = SNAPSHOT_WINDOW) -> tuple:
+    """Return (max_row_count, [(date, rows), ...]) over the last `window` snapshots.
+
+    Returns (None, []) when no snapshot sidecars exist yet (first ever publish).
+    """
+    keys = sorted(k for k in _list_keys(s3, bucket, "snapshots/aps_gazette_vacancies-")
+                  if k.endswith(".meta.json"))
+    entries = []
+    for key in keys[-window:]:
+        try:
+            meta = json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
+            date = key.rsplit("-", 1)[-1].replace(".meta.json", "")
+            entries.append((date, int(meta["row_count"])))
+        except Exception:
+            continue          # an unreadable sidecar must not silently lower the mark
+    if not entries:
+        return None, []
+    return max(r for _, r in entries), entries
+
+
+def _corpus_watermark(s3, bucket: str) -> str | None:
+    """Return the max gazette date (YYYY-MM-DD) across the pdfs/ archive."""
+    best = None
+    for key in _list_keys(s3, bucket, "pdfs/"):
+        m = _PDF_DATE_RE.search(key)
+        if not m:
+            continue
+        date = f"{m.group(3)}-{_MONTHS[m.group(2)]:02d}-{m.group(1)}"
+        if best is None or date > best:
+            best = date
+    return best
+
+
+def check_publish_guard(s3_pub, bkt_pub, s3_priv, bkt_priv) -> list:
+    """Compare the release about to be pushed against both R2 watermarks.
+
+    Returns a list of failure strings; empty means safe to publish. Always prints
+    the snapshot window it consulted, so the guard's reach is legible at the
+    moment it matters rather than assumed from the default.
+    """
+    print("  -- publish guard --")
+    meta_path = Path("data/release/aps_gazette_vacancies.meta.json")
+    if not meta_path.exists():
+        return [f"no local sidecar at {meta_path} — nothing to verify"]
+    local = json.loads(meta_path.read_text())
+    cand_rows = int(local["row_count"])
+    cand_date = local.get("corpus_max_gazette_date")
+
+    failures = []
+
+    mark, entries = _snapshot_watermark(s3_pub, bkt_pub)
+    if mark is None:
+        print("     snapshots: none found — first publish, row-count check skipped")
+    else:
+        span = f"{entries[0][0]}..{entries[-1][0]}"
+        print(f"     snapshots read: {len(entries)} of last {SNAPSHOT_WINDOW}  ({span})")
+        print(f"       {', '.join(f'{d}={r:,}' for d, r in entries)}")
+        print(f"     highest published row_count: {mark:,}   candidate: {cand_rows:,}")
+        if cand_rows < mark:
+            failures.append(
+                f"row_count {cand_rows:,} is below the highest published "
+                f"({mark:,}, in the {span} window) — publishing would drop "
+                f"{mark - cand_rows:,} rows"
+            )
+
+    corpus = _corpus_watermark(s3_priv, bkt_priv)
+    if corpus is None:
+        print("     pdfs/: empty — corpus check skipped")
+    elif cand_date is None:
+        print("     corpus: sidecar has no corpus_max_gazette_date — check skipped "
+              "(rebuild to populate it)")
+    else:
+        print(f"     archived gazettes to: {corpus}   candidate corpus to: {cand_date}")
+        if cand_date < corpus:
+            failures.append(
+                f"corpus ends {cand_date} but the PDF archive holds gazettes to "
+                f"{corpus} — the build is missing parsed issues"
+            )
+
+    print("     VERDICT: " + ("clear" if not failures else "BLOCKED"))
+    for f in failures:
+        print(f"       - {f}")
+    return failures
+
+
+def push(dry_run: bool = False, force_stale: bool = False) -> None:
     _check_env("R2_ACCOUNT_ID",
                "R2_PRIVATE_ACCESS_KEY_ID", "R2_PRIVATE_SECRET_ACCESS_KEY", "R2_PRIVATE_BUCKET",
                "R2_PUBLIC_ACCESS_KEY_ID",  "R2_PUBLIC_SECRET_ACCESS_KEY",  "R2_PUBLIC_BUCKET")
@@ -252,37 +388,72 @@ def push(dry_run: bool = False) -> None:
     if dry_run:
         print("Mode: dry run\n")
 
+    # Guard first: nothing is written until the release clears both watermarks.
+    failures = check_publish_guard(s3_pub, bkt_pub, s3_priv, bkt_priv)
+    if failures:
+        if force_stale:
+            print("\n  --force-stale given: publishing anyway.\n")
+        elif dry_run:
+            print("\n  Dry run: a real push would be BLOCKED here.\n")
+        else:
+            print("\nPush aborted. Rebuild from a current corpus, or pass "
+                  "--force-stale if this regression is intended.", file=sys.stderr)
+            sys.exit(1)
+    print()
+
     total_mb = 0.0
     print("  -- private --")
     for local, r2_key in PUSH_PRIVATE:
         msg = _push_one(s3_priv, bkt_priv, local, r2_key, dry_run)
-        print(f"  {msg}")
+        print(f"  [private] {msg}")
+        if msg.startswith("pushed"):
+            total_mb += Path(local).stat().st_size / 1e6
+
+    # ── Dated snapshots (R2-versioning substitute; kept indefinitely) ───────────
+    # Copy to snapshots/<name>-YYYYMMDD.<ext>. Unconditional for the date:
+    # same-day re-runs overwrite that day's snapshot.
+    #
+    # DESTINATION IS PER-ROW, never a default. The release parquet and its sidecar
+    # are public artefacts and their snapshots are public; the raw parquet,
+    # manifest, parse log and classifications are private pipeline state and their
+    # snapshots MUST stay in the private bucket. Each row names its own client and
+    # bucket so a new entry cannot inherit the wrong one by position.
+    #
+    # The raw parquet, manifest and parse log were previously un-snapshotted. That
+    # is why the 2026-08-25 incident was a rebuild from PDFs rather than a restore:
+    # the single mutable copy of each had already been overwritten. Retention is
+    # deliberately unbounded — a rolling window's failure mode is a cliff, and the
+    # cliff is exactly that incident.
+    #
+    # ORDER MATTERS: snapshots are written BEFORE the public release, because
+    # they are the authority check_publish_guard reads. If a push dies between
+    # the two, the watermark is higher than what is live — conservative, so the
+    # next guard over-blocks rather than going blind. The reverse order would
+    # publish rows no immutable record covers.
+    date = datetime.now(timezone.utc).strftime("%Y%m%d")
+    snapshots = [
+        (s3_pub,  bkt_pub,  "data/release/aps_gazette_vacancies.parquet",   f"snapshots/aps_gazette_vacancies-{date}.parquet"),
+        (s3_pub,  bkt_pub,  "data/release/aps_gazette_vacancies.meta.json", f"snapshots/aps_gazette_vacancies-{date}.meta.json"),
+        (s3_priv, bkt_priv, "data/job_family_classifications.parquet",      f"snapshots/job_family_classifications-{date}.parquet"),
+        (s3_priv, bkt_priv, "data/gazette_vacancies_raw.parquet",           f"snapshots/gazette_vacancies_raw-{date}.parquet"),
+        (s3_priv, bkt_priv, "data/manifest.csv",                            f"snapshots/manifest-{date}.csv"),
+        (s3_priv, bkt_priv, "data/parse_log.csv",                           f"snapshots/parse_log-{date}.csv"),
+    ]
+    print("  -- snapshots --")
+    for s3, bkt, local, r2_key in snapshots:
+        dest = "public " if bkt == bkt_pub else "private"
+        msg = _push_one(s3, bkt, local, r2_key, dry_run)
+        print(f"  [{dest}] {msg}")
         if msg.startswith("pushed"):
             total_mb += Path(local).stat().st_size / 1e6
 
     print("  -- public --")
     for local, r2_key in PUSH_PUBLIC:
         msg = _push_one(s3_pub, bkt_pub, local, r2_key, dry_run)
-        print(f"  {msg}")
+        print(f"  [public ] {msg}")
         if msg.startswith("pushed"):
             total_mb += Path(local).stat().st_size / 1e6
 
-    # ── Dated snapshots (R2-versioning substitute; kept indefinitely) ───────────
-    # After the normal pushes, copy the published release + sidecar (public) and
-    # the classifications parquet (private) to snapshots/<name>-YYYYMMDD.<ext>.
-    # Unconditional for the date: same-day re-runs overwrite that day's snapshot.
-    date = datetime.now(timezone.utc).strftime("%Y%m%d")
-    snapshots = [
-        (s3_pub,  bkt_pub,  "data/release/aps_gazette_vacancies.parquet",   f"snapshots/aps_gazette_vacancies-{date}.parquet"),
-        (s3_pub,  bkt_pub,  "data/release/aps_gazette_vacancies.meta.json", f"snapshots/aps_gazette_vacancies-{date}.meta.json"),
-        (s3_priv, bkt_priv, "data/job_family_classifications.parquet",      f"snapshots/job_family_classifications-{date}.parquet"),
-    ]
-    print("  -- snapshots --")
-    for s3, bkt, local, r2_key in snapshots:
-        msg = _push_one(s3, bkt, local, r2_key, dry_run)
-        print(f"  {msg}")
-        if msg.startswith("pushed"):
-            total_mb += Path(local).stat().st_size / 1e6
 
     print()
     if dry_run:
@@ -309,6 +480,11 @@ if __name__ == "__main__":
         "--dry-run", action="store_true",
         help="print what would be transferred without actually transferring",
     )
+    parser.add_argument(
+        "--force-stale", action="store_true",
+        help="publish even if the release fails the staleness guard (push only). "
+             "Only for a deliberate, understood regression — read the guard output first",
+    )
     args = parser.parse_args()
 
     if args.direction == "pull":
@@ -316,6 +492,6 @@ if __name__ == "__main__":
     elif args.direction == "push-pdfs":
         push_pdfs(dry_run=args.dry_run)
     elif args.direction == "push":
-        push(dry_run=args.dry_run)
+        push(dry_run=args.dry_run, force_stale=args.force_stale)
     else:
         pull_pdfs(dry_run=args.dry_run)

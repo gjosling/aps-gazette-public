@@ -29,6 +29,7 @@ The CSV cannot carry embedded metadata — use the sidecar for CSV provenance.
 | `job_family_prompt_version` | Version of the job-family classification prompt in `08_classify_job_family.py`. |
 | `pipeline_stage` | Which pipeline step last wrote the file (`06_build_release`, `07_clean_text`, or `08_classify_job_family`). |
 | `row_count` | Number of rows in the file. |
+| `corpus_max_gazette_date` | Latest `gazette_date` present in the release — the coverage end date. |
 
 **`dataset_version` policy** (semantic-ish versioning of the *dataset contract*, not the code):
 

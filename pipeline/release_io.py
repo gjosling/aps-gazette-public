@@ -143,6 +143,13 @@ def write_release(df: pd.DataFrame, stage: str) -> None:
 
     meta = build_metadata(stage)
     meta["row_count"] = str(len(df))
+    # Coverage end date: lets a consumer see where the data stops without scanning
+    # the file, and is a fact about this artefact rather than about build infra.
+    # Also read by r2_sync.check_publish_guard as the candidate corpus watermark.
+    meta["corpus_max_gazette_date"] = (
+        str(pd.to_datetime(df["gazette_date"]).max().date())
+        if "gazette_date" in df.columns and len(df) else ""
+    )
 
     # pandas.DataFrame.to_parquet cannot set file-level key-value metadata, so
     # convert via pyarrow and merge our aps_gazette:* keys into the schema

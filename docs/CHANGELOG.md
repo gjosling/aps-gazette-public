@@ -14,7 +14,7 @@ dataset-version bump.
   publish with failing checks.
 
 ## 1.9.0 — 2026-08-26
-- **Fixed:** version 1.8.0, published 2026-08-25 22:06 UTC, contained **87,801 rows —
+- **Fixed:** version 1.8.0, published 2026-08-25, contained **87,801 rows —
   694 fewer than the 88,495 published on 21 August**. Five weeks of gazette notices
   (27 July – 21 August 2026) were absent from it. The cause was a local pipeline run
   pushed from a working copy whose state was five weeks stale: `r2_sync.py push`
