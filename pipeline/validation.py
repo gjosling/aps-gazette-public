@@ -10,7 +10,7 @@ build continues.
 Entry points
 ------------
   validate_release(df, expectations) -> list[Finding]
-      Release-file checks (1a–1i, 2, 5, 6). Called from 06_build_release.py with
+      Release-file checks (1a–1i, 2, 5, 6, 10). Called from 06_build_release.py with
       the post-dedup DataFrame before writing output, and again from the end of
       07_clean_text.py (where description_clean exists, so check 6 can run).
       Callers exit 1 if any returned finding is FAIL.
@@ -62,6 +62,15 @@ _spec = importlib.util.spec_from_file_location(
 )
 bac = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bac)
+
+# BASE_URL from 01_download.py — the URL-shape check must assert against the same
+# constant the downloader used, not a copy that can drift.
+_dl_spec = importlib.util.spec_from_file_location(
+    "download_for_validation",
+    _PIPELINE_DIR / "01_download.py",
+)
+dl = importlib.util.module_from_spec(_dl_spec)
+_dl_spec.loader.exec_module(dl)
 
 # Prefix pool for check 2: every canonical agency name, MINUS the collapsed
 # names that forward-map/remap to their current-name canonical in
@@ -417,6 +426,74 @@ def check_posting_kind(df, exp) -> list:            # 9 (activates after posting
     return findings
 
 
+_SHA256_RE = r"^[0-9a-f]{64}$"
+
+
+def check_pdf_provenance(df, exp) -> list:          # 10
+    """Source-PDF provenance integrity.
+
+    The structural parts are FAIL with no configurable bound: the manifest join
+    is provably total (every raw row matches a downloaded manifest entry), so a
+    null URL or a malformed value means the join broke, not that the data drifted.
+
+    sha256 coverage is different — it depends on the PDF archive and its hash
+    ledger being complete, which is a fact about the archive rather than about
+    this code. It gets a committed bound, and is dormant while
+    expectations.max_missing_pdf_sha256 is null.
+    """
+    if "gazette_pdf_url" not in df.columns:
+        # Dormant until the columns land; once the bound is armed, a missing
+        # column is a build-ordering violation and fails below.
+        if exp.get("max_missing_pdf_sha256") is None:
+            return []
+        return [Finding(FAIL, "pdf provenance",
+                        "expectations.max_missing_pdf_sha256 is set but "
+                        "gazette_pdf_url is missing (the source-PDF join did not "
+                        "run — build ordering violated)")]
+
+    findings = []
+    url = df["gazette_pdf_url"]
+
+    n_null = int(url.isna().sum())
+    if n_null:
+        findings.append(Finding(FAIL, "gazette_pdf_url nulls",
+                                f"{n_null:,} rows, expected 0 (the manifest join is total)"))
+
+    bad_shape = url.dropna()
+    n_bad = int((~(bad_shape.str.startswith(dl.BASE_URL) & bad_shape.str.endswith(".pdf"))).sum())
+    if n_bad:
+        findings.append(Finding(FAIL, "gazette_pdf_url shape",
+                                f"{n_bad:,} rows not {dl.BASE_URL}...pdf"))
+
+    sha = df["gazette_pdf_sha256"]
+    n_malformed = int((~sha.dropna().str.match(_SHA256_RE)).sum())
+    if n_malformed:
+        findings.append(Finding(FAIL, "gazette_pdf_sha256 malformed",
+                                f"{n_malformed:,} rows not 64 lowercase hex chars"))
+
+    # One source PDF per gazette. More than one distinct (url, sha256) behind a
+    # single (gazette_id, gazette_date, gazette_type) means the join fanned out.
+    pairs = (df.dropna(subset=["gazette_pdf_url"])
+               .groupby(["gazette_id", "gazette_date", "gazette_type"], dropna=False)
+               [["gazette_pdf_url", "gazette_pdf_sha256"]]
+               .nunique())
+    fanned = pairs[(pairs["gazette_pdf_url"] > 1) | (pairs["gazette_pdf_sha256"] > 1)]
+    if len(fanned):
+        ex = "; ".join(f"{i[0]}/{i[1]}/{i[2]}" for i in fanned.index[:3])
+        findings.append(Finding(FAIL, "multiple source PDFs per gazette",
+                                f"{len(fanned)} gazette(s): {ex}"))
+
+    bound = exp.get("max_missing_pdf_sha256")
+    n_missing = int(sha.isna().sum())
+    if bound is None:
+        print(f"  SKIP  gazette_pdf_sha256 coverage: bound not set "
+              f"({n_missing:,} rows currently missing a hash)")
+    elif n_missing > bound:
+        findings.append(Finding(FAIL, "gazette_pdf_sha256 coverage",
+                                f"{n_missing:,} rows missing a hash, expected <= {bound:,}"))
+    return findings
+
+
 def check_boilerplate_residual(df, exp) -> list:    # 6
     """Boilerplate-residual ceiling. Skipped (with an explicit line) when
     description_clean is absent — it does not exist in 06's DataFrame; the real
@@ -468,6 +545,8 @@ def validate_release(df, expectations) -> list:
     _report("pre-2022-07 DCCEEW guard", check_premog_dcceew(df, expectations), findings)
     _report("AM-group bounds", check_am_groups(df, expectations), findings)
     _report("posting_kind bounds", check_posting_kind(df, expectations), findings)
+    # check 10 prints its own SKIP line while the coverage bound is unset
+    _report("pdf provenance", check_pdf_provenance(df, expectations), findings)
     # check 6 prints its own SKIP line when description_clean is absent
     bp = check_boilerplate_residual(df, expectations)
     if "description_clean" in df.columns:
@@ -630,6 +709,11 @@ def print_current(expectations, release_path=RELEASE_PARQUET) -> None:
         }
     else:
         observed["am_linkage"] = None
+
+    observed["max_missing_pdf_sha256"] = (
+        int(df["gazette_pdf_sha256"].isna().sum())
+        if "gazette_pdf_sha256" in df.columns else None
+    )
 
     if "posting_kind" in df.columns:
         pk = df["posting_kind"]

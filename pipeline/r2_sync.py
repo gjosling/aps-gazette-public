@@ -12,7 +12,16 @@ wrapper that bookends each run:
 
   push-pdfs  (after download) local → R2  Archive new PDFs to the private bucket
                                           under pdfs/. Idempotent — already-archived
-                                          PDFs are skipped by sha256 comparison.
+                                          PDFs are skipped by sha256 comparison. Also
+                                          records each PDF's hash in the ledger
+                                          (data/pdf_hashes.csv), which backs the
+                                          gazette_pdf_sha256 release column.
+
+  hash-pdfs  (manual only)   local only   Hash data/pdfs/ into the ledger without
+                                          touching R2. --all re-hashes everything;
+                                          the default covers only PDFs the ledger
+                                          does not yet know. Used for the backfill
+                                          and after a local-only download.
 
   push       (end of run)    local → R2  Persist updated state files and publish
                                           the release parquet, CSV, sidecar JSON and
@@ -56,6 +65,7 @@ Usage:
     python pipeline/r2_sync.py push-pdfs [--dry-run]
     python pipeline/r2_sync.py push [--dry-run] [--force-stale]
     python pipeline/r2_sync.py pull-pdfs [--dry-run]
+    python pipeline/r2_sync.py hash-pdfs [--all] [--dry-run]
 """
 
 import argparse
@@ -71,11 +81,15 @@ import boto3
 from boto3.s3.transfer import TransferConfig
 from dotenv import load_dotenv
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pdf_ledger
+
 load_dotenv()
 
 # Pull: (r2_key, local_path) — missing R2 objects are skipped silently.
 PULL_PRIVATE = [
     ("manifest.csv",                          "data/manifest.csv"),
+    ("pdf_hashes.csv",                        "data/pdf_hashes.csv"),
     ("parse_log.csv",                         "data/parse_log.csv"),
     ("gazette_vacancies_raw.parquet",         "data/gazette_vacancies_raw.parquet"),
     ("job_family_classifications.parquet",    "data/job_family_classifications.parquet"),
@@ -84,6 +98,7 @@ PULL_PRIVATE = [
 # Push private: (local_path, r2_key) — missing local files are skipped with a warning.
 PUSH_PRIVATE = [
     ("data/manifest.csv",                          "manifest.csv"),
+    ("data/pdf_hashes.csv",                        "pdf_hashes.csv"),
     ("data/parse_log.csv",                         "parse_log.csv"),
     ("data/gazette_vacancies_raw.parquet",         "gazette_vacancies_raw.parquet"),
     ("data/job_family_classifications.parquet",    "job_family_classifications.parquet"),
@@ -165,13 +180,14 @@ def _remote_meta(s3, bucket: str, key: str) -> tuple:
         return None, None, None
 
 
-def _push_one(s3, bucket: str, local: str, r2_key: str, dry_run: bool) -> str:
+def _push_one(s3, bucket: str, local: str, r2_key: str, dry_run: bool,
+              local_hash: str | None = None) -> str:
     p = Path(local)
     if not p.exists():
         return f"SKIP (not found locally): {local}"
 
     local_size = p.stat().st_size
-    local_hash = _sha256_file(p)
+    local_hash = local_hash or _sha256_file(p)
     remote_hash, remote_etag, remote_ctype = _remote_meta(s3, bucket, r2_key)
 
     if remote_hash == local_hash:
@@ -235,18 +251,60 @@ def push_pdfs(dry_run: bool = False) -> None:
         print("Mode: dry run\n")
 
     total_mb = 0.0
+    entries = {}
     for pdf in pdfs:
         r2_key = f"pdfs/{pdf.name}"
-        msg = _push_one(s3, bucket, str(pdf), r2_key, dry_run)
+        # Hashed once here and reused for the R2 stamp and the ledger, so the value
+        # recorded in the release is the hash of the bytes actually archived.
+        local_hash = pdf_ledger.sha256_file(pdf)
+        entries[pdf.name] = (local_hash, pdf.stat().st_size)
+        msg = _push_one(s3, bucket, str(pdf), r2_key, dry_run, local_hash=local_hash)
         print(f"  {msg}")
         if msg.startswith("pushed"):
             total_mb += pdf.stat().st_size / 1e6
+
+    _update_ledger(entries, dry_run)
 
     print()
     if dry_run:
         print("Dry run complete.")
     else:
         print(f"Archive complete. {total_mb:.1f} MB uploaded this run.")
+
+
+def _update_ledger(entries: dict, dry_run: bool) -> dict:
+    """Merge hashes into data/pdf_hashes.csv and report. Shared by push-pdfs and
+    hash-pdfs so both paths warn identically on a reissue."""
+    summary = pdf_ledger.update(entries, dry_run=dry_run)
+    print()
+    print("  -- pdf hash ledger --")
+    verb = "would hold" if dry_run else "holds"
+    print(f"  {len(summary['added']):,} added, {len(summary['changed']):,} changed, "
+          f"{summary['unchanged']:,} unchanged; ledger {verb} {summary['total']:,} PDFs")
+    # A changed hash means APSC reissued a PDF we have already parsed. Loud, with
+    # the blast radius, because the rows parsed from the old bytes are now stale
+    # relative to the hash the release records for them.
+    for line in summary["changed"]:
+        print(f"  ::warning::source PDF reissued: {line}")
+    if summary["changed"]:
+        print(f"  {len(summary['changed'])} PDF(s) reissued — reparse them to bring "
+              f"parsed rows back in line with the recorded hash.")
+    return summary
+
+
+def hash_pdfs(all_files: bool = False, dry_run: bool = False) -> None:
+    """Hash data/pdfs/ into the ledger. No R2 access, no credentials required."""
+    pdf_dir = Path("data/pdfs")
+    if not pdf_dir.exists():
+        print("data/pdfs/ not found — nothing to hash.")
+        return
+    scope = "all local PDFs" if all_files else "PDFs not yet in the ledger"
+    print(f"Hashing {scope} → {pdf_ledger.LEDGER_PATH}")
+    if dry_run:
+        print("Mode: dry run\n")
+    entries = pdf_ledger.hash_dir(pdf_dir, only_missing=not all_files)
+    print(f"  hashed {len(entries):,} file(s)")
+    _update_ledger(entries, dry_run)
 
 
 def pull_pdfs(dry_run: bool = False) -> None:
@@ -408,6 +466,85 @@ def check_publish_guard(s3_pub, bkt_pub, s3_priv, bkt_priv) -> list:
     return failures
 
 
+# ── Ledger guard ───────────────────────────────────────────────────────────────
+#
+# data/pdf_hashes.csv is private state, and the publish guard above does not cover
+# private state — its two watermarks are the published snapshots and the pdfs/
+# archive. That leaves the ledger exposed to exactly the 1.8.0 failure: a stale
+# working copy pushed over newer remote state, silently. Merge-not-rewrite makes an
+# in-process run unable to shrink the ledger, but it cannot help a working copy that
+# was already stale when the run started (or one that never pulled).
+#
+# So: before push writes anything, read the REMOTE ledger and refuse if the local
+# one has fewer rows, or has lost a filename the remote holds. The ledger only ever
+# grows, so either is a regression. Override with --force-stale, the same shape as
+# the publish guard.
+
+
+def _read_remote_ledger(s3, bucket: str):
+    """Return (row_count, {filenames}) for the remote ledger.
+
+    (None, None)     no remote ledger yet — first push, nothing to regress against.
+    ("unreadable", …) present but unparsable — the caller treats this as a failure:
+                     an object we cannot read is one we cannot prove we are not
+                     truncating, and silence is what made 2026-08-25 invisible.
+    """
+    import csv as _csv
+    import io as _io
+    try:
+        body = s3.get_object(Bucket=bucket, Key="pdf_hashes.csv")["Body"].read()
+    except Exception as e:
+        code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
+        if code in ("404", "NoSuchKey"):
+            return None, None
+        return "unreadable", str(e)
+    try:
+        rows = list(_csv.DictReader(_io.StringIO(body.decode())))
+        return len(rows), {r["filename"] for r in rows}
+    except Exception as e:                                   # pragma: no cover
+        return "unreadable", str(e)
+
+
+def check_ledger_guard(s3_priv, bkt_priv) -> list:
+    """Refuse to push a hash ledger that is smaller than the one already in R2."""
+    print("  -- ledger guard --")
+    local_path = Path("data/pdf_hashes.csv")
+    if not local_path.exists():
+        print("     no local ledger — push will skip it, remote untouched")
+        return []
+
+    local = pdf_ledger.load(local_path)
+    remote_n, remote_names = _read_remote_ledger(s3_priv, bkt_priv)
+
+    if remote_n is None:
+        print(f"     remote: none yet — first push of {len(local):,} PDFs")
+        return []
+    if remote_n == "unreadable":
+        print(f"     remote ledger unreadable: {remote_names}")
+        return ["remote pdf_hashes.csv exists but could not be read — refusing to "
+                "overwrite state that cannot be compared"]
+
+    print(f"     remote ledger: {remote_n:,} PDFs   local: {len(local):,}")
+    failures = []
+    if len(local) < remote_n:
+        failures.append(
+            f"pdf_hashes.csv has {len(local):,} rows locally but {remote_n:,} in R2 — "
+            f"pushing would drop {remote_n - len(local):,} PDF hashes (stale working "
+            f"copy? run `r2_sync.py pull` first)"
+        )
+    lost = remote_names - set(local)
+    if lost:
+        ex = ", ".join(sorted(lost)[:3])
+        failures.append(
+            f"pdf_hashes.csv is missing {len(lost):,} filename(s) present in R2 "
+            f"(e.g. {ex}) — the ledger only ever grows"
+        )
+    print("     VERDICT: " + ("clear" if not failures else "BLOCKED"))
+    for f in failures:
+        print(f"       - {f}")
+    return failures
+
+
 def push(dry_run: bool = False, force_stale: bool = False) -> None:
     _check_env("R2_ACCOUNT_ID",
                "R2_PRIVATE_ACCESS_KEY_ID", "R2_PRIVATE_SECRET_ACCESS_KEY", "R2_PRIVATE_BUCKET",
@@ -419,8 +556,11 @@ def push(dry_run: bool = False, force_stale: bool = False) -> None:
     if dry_run:
         print("Mode: dry run\n")
 
-    # Guard first: nothing is written until the release clears both watermarks.
+    # Guards first: nothing is written until the release clears both watermarks and
+    # the private hash ledger is shown not to be regressing.
     failures = check_publish_guard(s3_pub, bkt_pub, s3_priv, bkt_priv)
+    print()
+    failures += check_ledger_guard(s3_priv, bkt_priv)
     if failures:
         if force_stale:
             print("\n  --force-stale given: publishing anyway.\n")
@@ -468,6 +608,7 @@ def push(dry_run: bool = False, force_stale: bool = False) -> None:
         (s3_priv, bkt_priv, "data/job_family_classifications.parquet",      f"snapshots/job_family_classifications-{date}.parquet"),
         (s3_priv, bkt_priv, "data/gazette_vacancies_raw.parquet",           f"snapshots/gazette_vacancies_raw-{date}.parquet"),
         (s3_priv, bkt_priv, "data/manifest.csv",                            f"snapshots/manifest-{date}.csv"),
+        (s3_priv, bkt_priv, "data/pdf_hashes.csv",                          f"snapshots/pdf_hashes-{date}.csv"),
         (s3_priv, bkt_priv, "data/parse_log.csv",                           f"snapshots/parse_log-{date}.csv"),
     ]
     print("  -- snapshots --")
@@ -499,17 +640,23 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "direction",
-        choices=["pull", "push-pdfs", "push", "pull-pdfs"],
+        choices=["pull", "push-pdfs", "push", "pull-pdfs", "hash-pdfs"],
         help=(
             "pull: R2 → local (run before pipeline).  "
             "push-pdfs: archive PDFs to private R2 (run after download).  "
             "push: local → R2 (run after pipeline).  "
-            "pull-pdfs: restore full PDF archive (manual, before full reparse)."
+            "pull-pdfs: restore full PDF archive (manual, before full reparse).  "
+            "hash-pdfs: hash data/pdfs/ into the hash ledger, no R2 access."
         ),
     )
     parser.add_argument(
         "--dry-run", action="store_true",
         help="print what would be transferred without actually transferring",
+    )
+    parser.add_argument(
+        "--all", action="store_true",
+        help="hash-pdfs only: re-hash every local PDF rather than just those the "
+             "ledger does not yet cover (this is what detects a reissued PDF)",
     )
     parser.add_argument(
         "--force-stale", action="store_true",
@@ -524,5 +671,7 @@ if __name__ == "__main__":
         push_pdfs(dry_run=args.dry_run)
     elif args.direction == "push":
         push(dry_run=args.dry_run, force_stale=args.force_stale)
+    elif args.direction == "hash-pdfs":
+        hash_pdfs(all_files=args.all, dry_run=args.dry_run)
     else:
         pull_pdfs(dry_run=args.dry_run)

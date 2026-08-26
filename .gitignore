@@ -11,6 +11,7 @@ data/*.parquet
 data/release/
 data/manifest.csv
 data/parse_log.csv
+data/pdf_hashes.csv
 data/classify_batch_ids.json
 data/diagnostics/
 data/r2_pdf_listing.txt

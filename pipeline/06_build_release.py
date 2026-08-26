@@ -22,6 +22,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validation
 import release_io
+import pdf_ledger
 
 # ── Load ──────────────────────────────────────────────────────────────────────
 
@@ -117,6 +118,91 @@ def add_am_linkage(df: pd.DataFrame) -> pd.DataFrame:
     print(f"AM linkage: {n_am:,} AM rows; {n_linked:,} rows linked into "
           f"{n_groups:,} posting groups")
     return df
+
+
+# ── Source-PDF provenance ─────────────────────────────────────────────────────
+#
+# gazette_pdf_url and gazette_pdf_sha256 make every row traceable to the exact
+# PDF it was parsed from.
+#
+# URL is verified by construction, not reconstructed: 01_download.py records the
+# URL it fetched in data/manifest.csv, and status='downloaded' means that exact
+# URL returned those bytes. The raw parquet carries no filename, so the join key
+# is (gazette_id, gazette_date, gazette_type) — verified unique across the whole
+# manifest, and asserted below rather than trusted.
+#
+# ORDER MATTERS: this runs BEFORE the gazette_type value renames further down
+# (weekly_old -> combined, weekly_vacancy -> vacancy_only). Joining afterwards
+# would need a reverse map maintained in two places; joining first uses the
+# manifest's own vocabulary unmapped.
+#
+# The row/PDF relationship is many-to-one, and heavily so after dedup: roughly
+# 560 distinct PDFs stand behind the release.
+#
+# sha256 comes from the ledger (data/pdf_hashes.csv, see pdf_ledger.py), not from
+# hashing at build time — CI discards PDFs when the runner exits, so a build-time
+# hash would be null for nearly every row.
+
+MANIFEST_SRC = 'data/manifest.csv'
+
+_PDF_PROVENANCE_COLS = ['gazette_pdf_url', 'gazette_pdf_sha256']
+_JOIN_KEY = ['gazette_id', 'gazette_date', 'gazette_type']
+
+
+def add_pdf_provenance(df: pd.DataFrame) -> pd.DataFrame:
+    """Add gazette_pdf_url and gazette_pdf_sha256, placed after vacancy_no.
+
+    Must be called before the gazette_type value renames."""
+    n_before = len(df)
+
+    man = pd.read_csv(MANIFEST_SRC)
+    man = man[man['status'] == 'downloaded'][_JOIN_KEY + ['filename', 'url']].copy()
+    man['gazette_date'] = pd.to_datetime(man['gazette_date']).dt.date
+
+    # The uniqueness the join relies on, enforced rather than assumed: a duplicated
+    # key on the right side of a left merge silently multiplies rows.
+    dupes = man.duplicated(_JOIN_KEY).sum()
+    if dupes:
+        raise ValueError(
+            f"{MANIFEST_SRC}: {dupes} duplicate {tuple(_JOIN_KEY)} key(s) — "
+            f"the source-PDF join is not well defined"
+        )
+
+    df = df.copy()
+    join_date = pd.to_datetime(df['gazette_date']).dt.date
+    df['_join_date'] = join_date
+    merged = df.merge(
+        man.rename(columns={'gazette_date': '_join_date'}),
+        on=['gazette_id', '_join_date', 'gazette_type'],
+        how='left',
+        validate='m:1',
+    )
+    merged.drop(columns=['_join_date'], inplace=True)
+
+    ledger = pdf_ledger.load()
+    merged['gazette_pdf_url'] = merged.pop('url')
+    merged['gazette_pdf_sha256'] = merged.pop('filename').map(
+        lambda f: ledger[f][0] if isinstance(f, str) and f in ledger else None
+    )
+
+    # The publish guard catches row-count DROPS, never inflation: a many-to-many
+    # join that fanned the release out would clear both watermarks cleanly. This
+    # assertion is the only thing standing between that and a published release.
+    if len(merged) != n_before:
+        raise ValueError(
+            f"source-PDF join changed the row count: {n_before:,} -> {len(merged):,}"
+        )
+
+    cols = [c for c in merged.columns if c not in _PDF_PROVENANCE_COLS]
+    vn = cols.index('vacancy_no')
+    merged = merged[cols[:vn + 1] + _PDF_PROVENANCE_COLS + cols[vn + 1:]]
+
+    n_url = int(merged['gazette_pdf_url'].notna().sum())
+    n_sha = int(merged['gazette_pdf_sha256'].notna().sum())
+    n_pdfs = int(merged['gazette_pdf_url'].nunique())
+    print(f"pdf provenance: {n_url:,}/{len(merged):,} rows have a source URL, "
+          f"{n_sha:,} a sha256; {n_pdfs:,} distinct source PDFs")
+    return merged
 
 
 # ── posting_kind (spec 08) ──────────────────────────────────────────────
@@ -277,6 +363,11 @@ def run():
         if col in df.columns:
             df.drop(columns=[col], inplace=True)
             print(f"{col}: dropped")
+
+    # ── Source-PDF provenance ─────────────────────────────────────────────────
+    # Before the gazette_type renames below — the manifest uses the raw vocabulary.
+
+    df = add_pdf_provenance(df)
 
     # Ensure duties_text sits immediately after description
     if 'duties_text' in df.columns and 'description' in df.columns:

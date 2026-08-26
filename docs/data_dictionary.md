@@ -17,7 +17,11 @@ The parquet embeds file-level key-value metadata under `aps_gazette:*` keys. The
 same fields, plus a per-file SHA-256 of the parquet and CSV, are published as a
 sidecar JSON alongside the release files:
 [`aps_gazette_vacancies.meta.json`](https://data.foiforest.org/gazette/aps_gazette_vacancies.meta.json).
-The CSV cannot carry embedded metadata — use the sidecar for CSV provenance.
+The CSV cannot carry embedded metadata — use the sidecar for CSV provenance. Those
+per-file hashes verify the file you downloaded, not that a rebuild would reproduce it:
+`csv.gz` embeds the write time in its gzip header and the parquet embeds `git_sha` and
+`build_timestamp_utc` in its schema metadata, so neither file is byte-reproducible
+across builds.
 
 | Field | Meaning |
 |-------|---------|
@@ -59,8 +63,25 @@ published versions were not archived and are not recoverable.
 | `gazette_id` | string | Gazette issue identifier (e.g. `PS1`, `PS23`). Resets to 1 each January, so not unique across years. |
 | `gazette_date` | date | Date of the gazette issue **this row was taken from** — not necessarily the day the vacancy was first advertised. Because daily rows are dropped in favour of their weekly counterpart (see [Daily vs. weekly deduplication](#daily-vs-weekly-deduplication)), nearly all rows carry a Thursday date and roughly two-thirds are dated later than the day the vacancy first appeared in the gazette. **Use `first_gazetted_date` for any time-series, weekday, or time-to-close analysis.** |
 | `first_gazetted_date` | date | Earliest gazette issue date on which this `vacancy_no` appeared, across daily and weekly gazettes, computed before deduplication. This is the date the vacancy was notified for the purpose of s25(1)(b) of the Australian Public Service Commissioners Directions 2022. Never later than `gazette_date`, and equal to it where the vacancy first appeared in the issue the row was taken from. Left-censored at the start of coverage: a vacancy first advertised before January 2020 shows its earliest in-coverage issue. |
+| `gazette_pdf_url` | string | Direct link to the gazette PDF **this row was parsed from**. Recorded by `01_download.py` at download time rather than reconstructed, so it is verified by construction: the URL is the one that returned these bytes. Many rows share one URL — roughly 560 distinct PDFs stand behind the release, because deduplication keeps the weekly notice over its daily counterpart. |
+| `gazette_pdf_sha256` | string | SHA-256 of the source PDF as archived. See [Verifying a row against the source PDF](#verifying-a-row-against-the-source-pdf) for what this does and does not assert. |
 | `gazette_type` | string | Source gazette type. Values: `vacancy_only` (post-2023 split format), `combined` (pre-2023 combined format), `daily`. Weekly outcome notices (a separate gazette type published post-2023 covering appointment and promotion outcomes) are not included in this dataset. Where the same vacancy appears in both a daily and a weekly gazette, the weekly row is kept and the daily row is dropped (weekly PDFs produce better structural parsing). Daily-only notices are retained. |
 | `vacancy_no` | string | Vacancy notice number as printed in the gazette (e.g. `VN-0752493`). Not guaranteed unique: the same `VN-` number can appear in both `vacancy_only` and `daily` gazettes for the same notice, and PS52/PS2 at year boundaries can reuse numbers across years. |
+
+#### Verifying a row against the source PDF
+
+To check any row against the primary source, fetch the PDF at its `gazette_pdf_url`
+and search the extracted text for the row's `vacancy_no`. The URL is recorded at
+download time rather than reconstructed, so it is the address that actually returned
+the bytes this row was parsed from.
+
+`gazette_pdf_sha256` pins **the artefact that was parsed, not what APSC currently
+serves**. If a fresh download of the recorded URL does not match the hash, the source
+was reissued after this dataset parsed it — a finding about the source, not a defect in
+the dataset. The recorded hash remains the correct description of the bytes the row came
+from.
+
+---
 
 ### Agency
 

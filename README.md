@@ -167,7 +167,7 @@ GitHub Actions runs the pipeline weekly (Fridays) and can be triggered manually 
 
 A validation step after parsing reconciles the parse log against the raw parquet; release checks in step 06 block publication on failure.
 
-R2 is used as the persistent state store across runs. At the start of each run, `r2_sync.py pull` restores the manifest, parse log, accumulated raw parquet, and job family classifications from R2 so the pipeline only processes new gazettes and new vacancies. After downloading, `r2_sync.py push-pdfs` archives any new PDFs to the private R2 bucket under `pdfs/` (already-archived PDFs are skipped). At the end, `r2_sync.py push` persists the updated state files (including classifications) and publishes the release parquet, CSV, metadata sidecar, and changelog. Uploads are compared by SHA-256: each object's local hash is checked against a `sha256` metadata value on the remote object, and a file whose hash already matches is skipped (R2/S3 ETags are not content hashes for multipart uploads, so they are not used). Each push also writes a dated snapshot of the published release under `snapshots/` (kept indefinitely; the sync never deletes). PDFs are otherwise transient and are discarded when the runner exits.
+R2 is used as the persistent state store across runs. At the start of each run, `r2_sync.py pull` restores the manifest, parse log, source-PDF hash ledger, accumulated raw parquet, and job family classifications from R2 so the pipeline only processes new gazettes and new vacancies. After downloading, `r2_sync.py push-pdfs` archives any new PDFs to the private R2 bucket under `pdfs/` (already-archived PDFs are skipped) and records each PDF's SHA-256 in `data/pdf_hashes.csv`, the ledger that populates the `gazette_pdf_sha256` release column. At the end, `r2_sync.py push` persists the updated state files (including classifications) and publishes the release parquet, CSV, metadata sidecar, and changelog. Uploads are compared by SHA-256: each object's local hash is checked against a `sha256` metadata value on the remote object, and a file whose hash already matches is skipped (R2/S3 ETags are not content hashes for multipart uploads, so they are not used). Each push also writes a dated snapshot of the published release under `snapshots/` (kept indefinitely; the sync never deletes). PDFs are otherwise transient and are discarded when the runner exits.
 
 CI requires eight repository secrets: `R2_ACCOUNT_ID` (shared), `R2_PRIVATE_ACCESS_KEY_ID`, `R2_PRIVATE_SECRET_ACCESS_KEY`, `R2_PRIVATE_BUCKET` (pipeline state, PDF archive, and job family classifications), `R2_PUBLIC_ACCESS_KEY_ID`, `R2_PUBLIC_SECRET_ACCESS_KEY`, `R2_PUBLIC_BUCKET` (release files), and `ANTHROPIC_API_KEY` (job family classification via Claude).
 
@@ -179,8 +179,12 @@ If the parser changes in a way that affects existing records, rebuild the datase
 # Restore pipeline state (manifest, parse log, raw parquet) from R2
 uv run python pipeline/r2_sync.py pull
 
-# Restore all archived PDFs from the private R2 bucket
+# Restore all archived PDFs from the private R2 bucket. Required: --full reparses
+# only what is in data/pdfs/, silently dropping any PDF absent locally.
 uv run python pipeline/r2_sync.py pull-pdfs
+
+# Rehash the restored archive into the ledger; --all detects a reissued PDF.
+uv run python pipeline/r2_sync.py hash-pdfs --all
 
 # Reparse everything, ignoring the parse log
 uv run python pipeline/02_parse.py batch --full

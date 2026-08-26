@@ -13,6 +13,53 @@ dataset-version bump.
 - **2026-07-06** — Build-time validation suite added; releases can no longer
   publish with failing checks.
 
+## 1.10.0 — 2026-08-27
+
+- **Added:** `gazette_pdf_url` and `gazette_pdf_sha256` — the source gazette PDF each
+  row was parsed from, and the SHA-256 of that PDF as archived. Both are populated for
+  **all 88,587 rows**, with no re-parse: the raw parquet is joined to `data/manifest.csv`
+  on `(gazette_id, gazette_date, gazette_type)`, verified unique across the manifest and
+  asserted at build time. The URL is not reconstructed — `01_download.py` records the URL
+  it fetched, so `status=downloaded` means that exact URL returned those bytes. The
+  relationship is many-to-one and heavily so after deduplication: **560 distinct PDFs**
+  stand behind the release.
+- **What the hash asserts.** It pins **the artefact that was parsed, not what APSC
+  currently serves**: a mismatch against a fresh download means the source was reissued,
+  which is a finding about the source rather than a defect in the dataset. And a recorded
+  hash verifies **a download, not a rebuild** — `csv.gz` embeds the write time in its gzip
+  header and the parquet embeds `git_sha` and `build_timestamp_utc` in its schema
+  metadata, so neither release file is byte-reproducible across builds. See the data
+  dictionary's *Verifying a row against the source PDF*.
+- **Verification tiers, recomputed as at 2026-08-27** against current state rather than
+  carried forward. Of 2,143 archived PDFs, in mutually exclusive tiers:
+
+  | Tier | Count | What it establishes |
+  |------|------:|---------------------|
+  | Re-fetched from APSC and hash-matched | 260 | Fidelity to the source. 247 in the 2020-corpus exercise, plus 13 new in this release's spot-check (15 rows sampled across every year and gazette type; 2 fell in the earlier set). |
+  | Agree with the frozen 2026-08-26 local baseline | 1,833 | Two copies agree — not that their shared ancestor was faithful. Computed before the archive was re-pulled, so independent of R2. |
+  | Post-baseline, CI-stamped at upload | 50 | Never independently re-verified. Late June 2026 onward. |
+
+  Separately, and cross-cutting: **all 2,143** R2 objects now carry a `sha256` stamp and
+  every stamp matches the archived bytes — the stamp-in-place work of the previous release
+  completed that coverage, which the 2026-08-25 note (257 / 1,873 / 13) predates. Note this
+  particular check is close to circular after a `pull-pdfs`, since it compares R2's stamp
+  against bytes pulled from R2; the load-bearing independent evidence is the 1,833-file
+  agreement with the committed baseline. Ten further APSC re-fetches recorded on 2026-08-25
+  (7 recovered, 3 newly downloaded) are not separately identifiable in the committed
+  baseline file, so tier 1 is a floor: 270 if those are included.
+- **Unchanged:** no existing value moved. Against
+  `snapshots/aps_gazette_vacancies-20260826.parquet` (88,587 rows, 35 columns, read from
+  the file), the rebuild is identical on **all 35 pre-existing columns — zero cells
+  changed** — with the same row count and the same `vacancy_no` multiset.
+  `description_clean` is among them: the corpus did not grow, so the corpus-wide
+  retroactive boilerplate pass that moved 143 rows at 1.9.0 reproduced exactly.
+- **Pipeline:** new `data/pdf_hashes.csv` hash ledger, maintained as pipeline state
+  (pulled, pushed and snapshotted with the manifest and parse log) because CI discards
+  PDFs when the runner exits. Distinct from the frozen `data/pdf_sha256.csv` baseline,
+  which the pipeline never writes. New `validation.py` check 10 blocks publication on a
+  null or malformed URL, a malformed hash, more than one source PDF behind a single
+  gazette, or any row missing a hash (`max_missing_pdf_sha256`, armed at 0).
+
 ## 1.9.0 — 2026-08-26
 - **Fixed:** version 1.8.0, published 2026-08-25, contained **87,801 rows —
   694 fewer than the 88,495 published on 21 August**. Five weeks of gazette notices
