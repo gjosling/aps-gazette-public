@@ -145,12 +145,24 @@ def _sha256_file(path: Path, chunk_size: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
-def _remote_sha256(s3, bucket: str, key: str) -> str | None:
-    """Return the `sha256` user-metadata stamped on the remote object, or None."""
+def _md5_file(path: Path, chunk_size: int = 1 << 20) -> str:
+    """Stream the file and return its hex MD5 — comparable to a non-multipart ETag."""
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(chunk_size), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _remote_meta(s3, bucket: str, key: str) -> tuple:
+    """Return (sha256 stamp or None, ETag or None, ContentType or None) for a key."""
     try:
-        return s3.head_object(Bucket=bucket, Key=key).get("Metadata", {}).get("sha256")
+        h = s3.head_object(Bucket=bucket, Key=key)
+        return (h.get("Metadata", {}).get("sha256"),
+                h.get("ETag", "").strip('"'),
+                h.get("ContentType"))
     except Exception:
-        return None
+        return None, None, None
 
 
 def _push_one(s3, bucket: str, local: str, r2_key: str, dry_run: bool) -> str:
@@ -160,8 +172,27 @@ def _push_one(s3, bucket: str, local: str, r2_key: str, dry_run: bool) -> str:
 
     local_size = p.stat().st_size
     local_hash = _sha256_file(p)
-    if _remote_sha256(s3, bucket, r2_key) == local_hash:
+    remote_hash, remote_etag, remote_ctype = _remote_meta(s3, bucket, r2_key)
+
+    if remote_hash == local_hash:
         return f"skip (unchanged, {local_size / 1e6:.1f} MB): {r2_key}"
+
+    # Already-archived-but-unstamped: an object uploaded before this script stamped
+    # sha256 has no metadata to compare, so the check above cannot recognise it and a
+    # naive fallthrough re-uploads the whole file to add one metadata key. When the
+    # remote ETag is a plain (non-multipart) MD5 that equals the local file's, the
+    # bytes are already identical and only the stamp is missing — copy the object onto
+    # itself with REPLACE to write the metadata, transferring nothing. This is what
+    # brings the pre-stamping PDF archive up to full coverage.
+    if remote_etag and "-" not in remote_etag and remote_etag == _md5_file(p):
+        if dry_run:
+            return f"would stamp in place (no transfer): {r2_key}"
+        extra = {"Metadata": {"sha256": local_hash}, "MetadataDirective": "REPLACE"}
+        if remote_ctype:
+            extra["ContentType"] = remote_ctype
+        s3.copy_object(Bucket=bucket, Key=r2_key,
+                       CopySource={"Bucket": bucket, "Key": r2_key}, **extra)
+        return f"stamped in place (no transfer): {r2_key}"
 
     mb = local_size / 1e6
     if dry_run:

@@ -35,8 +35,14 @@ jobs:
       - name: Pull pipeline state from R2
         run: uv run python pipeline/r2_sync.py pull
 
+      # --year-start 2020 (not 2021): the archive step below uploads whatever is in
+      # data/pdfs/ on the runner, which is only what this run downloaded. With 2021 as
+      # the start, no CI run could ever see — and therefore ever archive — a 2020 PDF,
+      # which is why the 2020 corpus sat single-copy on one laptop until 2026-08-26.
+      # Already-downloaded dates are skipped via manifest.csv, so widening the range
+      # costs one extra pass of skips, not re-downloads.
       - name: Download new gazettes
-        run: uv run python pipeline/01_download.py --year-start 2021 --year-end $(date +%Y)
+        run: uv run python pipeline/01_download.py --year-start 2020 --year-end $(date +%Y)
 
       - name: Archive PDFs to R2
         run: uv run python pipeline/r2_sync.py push-pdfs
