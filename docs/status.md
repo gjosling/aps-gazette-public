@@ -1,9 +1,20 @@
 # Status and handover
 
-Date: 2026-12-24. Update this file at the end of each maintenance session. The rules on the
+Date: 2026-12-25. Update this file at the end of each maintenance session. The rules on the
 production architecture are in `CLAUDE.md`.
 
-## Production state
+## Current state, 2026-12-25
+
+**Version 1.11.0 is public.** Run 51666037740 published candidate `51548453632-1` on 2026-12-24 21:02 UTC.
+
+- The public parquet, CSV and `.meta.json` have the same SHA-256 as the candidate. Parquet: `071f67cf6f03...`.
+- 91,576 notices to 2026-12-17. Unresolved: 23 and 24 December, also in the metadata.
+- The new dated copy is `snapshots/aps_gazette_vacancies-20261224.*`. The 44 older dated files are unchanged.
+  They still have the contact details that 1.11.0 removes: `docs/proposal-snapshot-correction.md`.
+- The workflow is enabled. `GAZETTE_SCHEDULE` is absent, so scheduled runs do nothing. Step 9 of the
+  recovery sequence waits for the maintainer's approval.
+
+## Production state before the recovery
 
 Read on 2026-12-24 from the GitHub Actions API, the run logs and the R2 inventory.
 
@@ -44,7 +55,7 @@ not publish it.
 - Publish 1.11.0 first from a run with the full reparse. Otherwise the same version number
   would cover two different sets of descriptions.
 
-## Repairs, complete and tested offline, not committed
+## Repairs, committed and in production
 
 | Requirement | Where |
 |-------------|-------|
@@ -73,9 +84,7 @@ Results on held material and on read-only R2 data, 2026-12-24:
 
 ## Recovery runs so far, 2026-12-24
 
-The recovery is at step 7 of the sequence below. The maintainer approved the publication of the corrected
-candidate `51548453632-1` (next section). The first attempt stopped, and nothing is published.
-`GAZETTE_SCHEDULE` is absent.
+Steps 1 to 8 of the sequence below are complete. The published candidate is `51548453632-1` (next section).
 
 - **Run 51664551640** (`publish-candidate`, 2026-12-24 20:48 UTC): the release check passed, then the guard in
   `r2_sync.py publish` stopped the run before any public write. The guard compares the date of the last
@@ -85,6 +94,7 @@ candidate `51548453632-1` (next section). The first attempt stopped, and nothing
 - **Guard corrected** (maintainer's decision, 2026-12-25): for each PDF dated after the last notice, the guard
   reads the PDF from R2 and counts its vacancy numbers. A number, or a PDF that cannot be read, stops the
   publication. It does not use the parse log, which a bad build can change. The row count check is as before.
+- **Run 51666037740** (`publish-candidate`): succeeded. The guard found no vacancy number in the three issues.
 
 - **Run 51523922808** (`full_reparse`): 51 PDFs, 27.1 MB, all seven missing weekly issues. All 2,081 PDFs
   were parsed again (179,458 rows). State is saved. It stopped at validation: `VN-0774458` has an agency
