@@ -6,6 +6,7 @@ Every name, number and address here is invented. Never add a value from a notice
 """
 
 import importlib.util
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -14,6 +15,7 @@ import pandas as pd
 
 PIPELINE = Path(__file__).resolve().parent.parent / "pipeline"
 sys.path.insert(0, str(PIPELINE))
+import contact_check
 import redaction
 import validation
 
@@ -93,6 +95,75 @@ class Redaction(unittest.TestCase):
         self.assertEqual(field("Branch of Pretend 0400 000 000 ICT"), f"Branch of Pretend {P} ICT")
         for value in ("25/Jobs@ABS_APS5", "2023-2024 00012", "00061234", "13 10 10", "$95,000 - $110,000"):
             self.assertEqual(field(value), value)
+
+    # The forms that the 1.11.0 candidate of 2026-12-24 still had. All details are invented.
+    LEFT_BEHIND = {
+        "Contact Officer: Sam Sampleton, 6200 0000": f"Contact Officer: {N}, {P}",
+        "Contact Officer: Sam Sampleton 6200 0000 / a@b.gov.au": f"Contact Officer: {N} {P} / {E}",
+        "Contact Officer: Sam Sampleton, 6200 0000 or Kim Pretendson, 6200 0001 To apply":
+            f"Contact Officer: {N}, {P} or {N}, {P} To apply",
+        "Please contact Sam Sampleton or Kim Pretendson at Pretend Global": f"Please contact {N} or {N} at Pretend Global",
+        "please contact Su-lin Sampleton on 02 6000 0000": f"please contact {N} on {P}",
+        "contact the Recruitment Team via 6200 0000 (option #1).": f"contact the Recruitment Team via {P} (option #1).",
+        "write to a@b.gov.au and/or 6200 0000.": f"write to {E} and/or {P}.",
+        "please contact Sam Sampleton on (0400) 000 000 today": f"please contact {N} on {P} today",
+        "a@b.gov.au or phone (02) 6200 000 about it": f"{E} or phone {P} about it",
+        "please contact Sam Sampleton on (02) 6200 00000.": f"please contact {N} on {P}.",
+        "02) 6200 0000 The agency": f"{P} The agency",
+        "or call Sam Sampleton on 02 – 6200 0000.": f"or call {N} on {P}.",
+        "contact Sam Sampleton on 080000000 Applications": f"contact {N} on {P} Applications",
+        "contact the Talent Team on (01) 6200 0000 or a@b.gov.au": f"contact the Talent Team on {P} or {E}",
+    }
+    NOT_CONTACTS = (
+        "Team Leader (Position ref: 6200 0000)", "position number: 62000000 full details", "$62 000 to $75 000",
+        "Join the meeting. Meeting ID: 362 000 000 000 Passcode: x", "Phone Conference ID: 620 000 000#",
+        "the 2023 2024 plan, 2022 – 2026, 2024-25", "from 0800 - 1600 and 1500 - 2300 on weekdays",
+        "closing Thursday, 9 June 2026 1130pm", "standards such as AS 3745-2010 planning for",
+        "Security Operations (62000000, 62000001), act", "ABN 62 000 000 000", "refer VN-0700000 and EXT-2024-0001",
+        "$95,000 - $110,000 plus 15.4%", "https://example.gov.au/2024/02/6200-0000.pdf",
+        "roles: 62000000 - APS 6 - ongoing 62000001 - APS 5",
+    )
+
+    def test_forms_left_behind_by_the_first_candidate(self):
+        self.check(self.LEFT_BEHIND)
+
+    def test_numbers_that_are_not_contacts_stay(self):
+        for text in self.NOT_CONTACTS:
+            with self.subTest(text=text):
+                self.assertEqual(redaction.redact_text(text), text)
+                self.assertEqual(contact_check.numbers_left(text), [])
+
+    def test_independent_check_finds_what_the_redaction_missed(self):
+        """The check must report each number although the redaction does not run here."""
+        for text, clean in self.LEFT_BEHIND.items():
+            if P in clean:
+                with self.subTest(text=text):
+                    self.assertTrue(contact_check.numbers_left(text))
+                    self.assertEqual(contact_check.numbers_left(clean), [])
+        # Forms that redaction.py does not know at all are reported too.
+        for text in ("Contact Officer: 6200-0000", "phone 0 2 6 2 0 0 0 0 0 0", "call 62.00.00.00"):
+            with self.subTest(text=text):
+                self.assertTrue(contact_check.numbers_left(text))
+        self.assertEqual(contact_check.numbers_left("6200 0000", structured=True), [])
+
+    def test_independent_check_finds_a_second_officer(self):
+        rows = ["we work with the people of the region and contact them"] * 3
+        frame = pd.DataFrame({"vacancy_no": ["VN-1", "VN-2", "VN-3", "VN-4", "VN-5"],
+                              "description": rows + [f"contact {N} or Kim Pretendson at x", f"contact {N} or People Region"]})
+        self.assertEqual(contact_check.names_left(frame), ["VN-4"])
+
+    def test_independent_check_is_independent(self):
+        source = Path(contact_check.__file__).read_text()
+        imports = re.findall(r"^(?:from|import) (\w+)", source, re.M)
+        self.assertEqual(sorted(imports), ["collections", "re"])
+        self.assertNotIn("nonname", source)
+
+    def test_independent_check_blocks_and_never_shows_the_value(self):
+        frame = pd.DataFrame({"vacancy_no": ["VN-1"], "description_clean": ["Contact Officer: 6200-0000"]})
+        self.assertEqual(validation.check_contact_details(frame, {}), [])
+        found = validation.check_contacts_independently(frame, {})
+        self.assertEqual([f.severity for f in found], [validation.FAIL])
+        self.assertNotIn("6200", str(found))
 
     def test_validation_blocks_and_never_shows_the_value(self):
         frame = pd.DataFrame({"vacancy_no": ["VN-1"], "description_clean": ["x"],

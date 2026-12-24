@@ -12,8 +12,9 @@ dates, agency and team names stay.
   redact_field(value)  short structured fields: the same, but a value that is nothing
                        except a contact detail becomes null, because a marker is not
                        a position number or an agency
-  residual(text)       the kinds of contact detail still present; written separately
-                       from the patterns above so that validation is a second opinion
+  residual(text)       the kinds of contact detail still present. It looks for the same number
+                       formats as the rules above, so it shows that they ran and not that
+                       they are complete. contact_check.py is the independent check
 
 All functions are idempotent and never print the text they work on.
 
@@ -30,7 +31,7 @@ from pathlib import Path
 
 # Stamped into release metadata as redaction_method_version. Bump on any change of rule.
 # 2026-07-v1 is the earlier method in 07_clean_text.py, which releases to 1.10.0 used.
-REDACTION_METHOD_VERSION = "2026-12-v2"
+REDACTION_METHOD_VERSION = "2026-12-v3"
 
 EMAIL_MARK, PHONE_MARK, NAME_MARK = "[email redacted]", "[phone redacted]", "[name redacted]"
 
@@ -71,6 +72,29 @@ _PHONE_LABEL_RE = re.compile(
 # "on 6200 0000", but not the years "2024 2025"
 _PHONE_LOCAL_RE = re.compile(r'(\b(?:on|call)\s)(?!(?:19|20)\d{2}\D?(?:19|20)\d{2})([2-9]\d{3}[ \-]\d{4})(?![\d/\-])')
 
+# "6200 0000", an eight-digit number without its area code. In free text this form is a telephone
+# number, unless it is a pair of years, follows a label such as "position", or is a time.
+_PHONE_8_RE = re.compile(
+    rf'(?i)((?:\b(?:position|positions|vacancy|reference|ref|job|meeting|requisition|id|pn)\b[^\w\[\]]{{0,3}}'
+    rf'(?:(?:no|number|numbers|id|ref)\b[^\w\[\]]{{0,3}})?)?)'
+    rf'{_START}(?!(?:19|20)\d{{2}})([2-9]\d{{3}}[ \u00a0]\d{{4}}){_END}(?!\s?(?:hours|hrs|[ap]m)\b)'
+)
+# An area code or mobile prefix, then groups with a digit or a bracket too few or too many:
+# "(02) 6200 000", "02) 6200 0000", "02 – 6200 0000", "(0400) 000 000", "0400 000 00".
+_PHONE_MISTYPED_RE = re.compile(
+    rf'{_START}(?:'
+    r'\(?\s?0\s?[1-8]\s?\)[\s\u2010-\u2015-]{0,3}(?!(?:19|20)\d{2}\b)\d{3,4}[ \u00a0-]?\d{3,5}'
+    r'|0[2378][ \u00a0][\u2010-\u2015-]?[ \u00a0]?(?!(?:19|20)\d{2}\b)\d{3,4}[ \u00a0]\d{3,5}'
+    r'|\(04\d{2}\)\s?\d{3}[ \u00a0]?\d{3}'
+    r'|04\d{2}[ \u00a0]\d{3}[ \u00a0]\d{2,4}'
+    rf'){_END}'
+)
+# Any 8 to 11 digits that directly follow a redacted name or address.
+_PHONE_AFTER_MARK_RE = re.compile(
+    r'(\[(?:name|email) redacted\][\s,:(\u2010-\u2015-]{0,4}(?:(?:on|at|via|or|and|and/or|phone|ph|tel|mobile)\b[\s:]{0,3}){0,2})'
+    rf'(?!(?:19|20)\d{{2}}\D)([02-9](?:[ \u00a0]?\d){{7,10}}){_END}'
+)
+
 _DIGIT_HINT = re.compile(r'\d[\d\s.\-\u2010-\u2015()]{4,}\d')
 
 
@@ -88,6 +112,8 @@ def _phones(text: str, free_text: bool) -> str:
         text = _PHONE_13_RE.sub(PHONE_MARK, text)
         text = _PHONE_LABEL_RE.sub(lambda m: m[1] + PHONE_MARK, text)
         text = _PHONE_LOCAL_RE.sub(lambda m: m[1] + PHONE_MARK, text)
+        text = _PHONE_MISTYPED_RE.sub(PHONE_MARK, text)
+        text = _PHONE_8_RE.sub(lambda m: m[0] if m[1] else PHONE_MARK, text)
     return text
 
 
@@ -98,7 +124,7 @@ NONNAME = frozenset(
     (Path(__file__).resolve().parent / "redaction_nonname_words.txt").read_text().splitlines()
     if line.strip() and not line.startswith("#")
 )
-_WORD = r"[A-Z][\w'\u2019]*[a-z][\w'\u2019]*(?:-[A-Z][\w'\u2019]+)*"
+_WORD = r"[A-Z][\w'\u2019]*[a-z][\w'\u2019]*(?:-[A-Za-z][\w'\u2019]+)*"
 _WORD_RE = re.compile(rf"{_WORD}|[A-Z]{{3,}}|[A-Z]\b\.?|\b(?:van|von|der|den|de|da|di|la|le|bin|al)\b")
 _RUN_RE = re.compile(rf"{_WORD}(?: +(?:{_WORD_RE.pattern}))+")
 _PLACE_RE = re.compile(r'Alice Springs|Murray[ -]Darling|Port \w+|Mount \w+|Norfolk Island|Christmas Island'
@@ -108,6 +134,8 @@ _TRIGGER_RE = re.compile(
     r"(?i:\b(?:contact(?:ing)?(?:\s+(?:officer|person|name))?|for\s+enquiries(?:\s+contact)?)\b)[\s:,\-\u2010-\u2015]*"
     r"(?:(?:Dr|Mr|Mrs|Ms|Miss|Prof|Professor)\.?\s+)?"
 )
+# "[name redacted] or <name>": the second contact officer
+_SECOND_RE = re.compile(r"\[name redacted\],?\s+(?:or|and|&)\s+(?:(?:Dr|Mr|Mrs|Ms|Miss|Prof|Professor)\.?\s+)?")
 _MARK = r'\[(?:phone|email) redacted\]'
 _MARK_RE = re.compile(_MARK)
 # What may stand between a name and the number or address it belongs to.
@@ -147,10 +175,9 @@ def _names_in(run: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _names(text: str) -> str:
-    # 1. straight after a contact phrase
+def _names_after(trigger, text: str) -> str:
     out, last = [], 0
-    for t in _TRIGGER_RE.finditer(text):
+    for t in trigger.finditer(text):
         if t.end() < last:
             continue
         run = _RUN_RE.match(text, t.end())
@@ -158,7 +185,14 @@ def _names(text: str) -> str:
         if spans and not _TEAM_NEXT_RE.match(text, t.end() + spans[0][1]):
             out += [text[last:t.end() + spans[0][0]], NAME_MARK]
             last = t.end() + spans[0][1]
-    text = "".join(out) + text[last:] if out else text
+    return "".join(out) + text[last:] if out else text
+
+
+def _names(text: str) -> str:
+    # 1. straight after a contact phrase, then straight after a name found that way
+    text = _names_after(_TRIGGER_RE, text)
+    if NAME_MARK in text:
+        text = _names_after(_SECOND_RE, text)
 
     # 2. joined to a redacted number or address
     if not _MARK_RE.search(text):
@@ -198,7 +232,9 @@ def redact_text(text):
         return text
     if "@" in text or "at]" in text.lower() or "at)" in text.lower():
         text = _EMAIL_RE.sub(EMAIL_MARK, text)
-    return _names(_phones(text, free_text=True))
+    text = _names(_phones(text, free_text=True))
+    joined = _PHONE_AFTER_MARK_RE.sub(lambda m: m[1] + PHONE_MARK, text) if _DIGIT_HINT.search(text) else text
+    return text if joined == text else _names(joined)      # the new mark can show another name
 
 
 def redact_field(value):

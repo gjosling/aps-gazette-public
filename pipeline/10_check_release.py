@@ -166,6 +166,7 @@ def evaluate(df, prev, meta, prev_meta, schema, prev_schema, manifest, parse_log
     values, counts = check_values(df, prev, meta, prev_meta, bounds)
     section("values", values)
     section("contact details", validation.check_contact_details(df, {}))
+    section("independent contact check", validation.check_contacts_independently(df, {}))
     return findings, counts
 
 

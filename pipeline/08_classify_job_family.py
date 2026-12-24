@@ -632,6 +632,7 @@ def run(
     mode: str = "auto",
     batch_size: int = BATCH_SIZE,
     persist_to_r2: bool = False,
+    no_paid_requests: bool = False,
     poll_timeout: int = POLL_TIMEOUT,
 ) -> None:
     print("=== 08 CLASSIFY JOB FAMILY ===")
@@ -701,7 +702,7 @@ def run(
     batches = load_batches()
     pending: set[str] = set()
     if any(b["status"] in ("submitting", "open") for b in batches):
-        if dry_run:
+        if dry_run or no_paid_requests:
             print("Open batches exist. A real run collects them first.")
         else:
             client = make_client()
@@ -749,6 +750,10 @@ def run(
     if dry_run:
         print("\n--dry-run: skipping API calls and file writes.")
         return
+    if no_paid_requests and not to_classify.empty:
+        print(f"Stopped: {len(to_classify):,} notices need a paid request, and --no-paid-requests is set.",
+              file=sys.stderr)
+        sys.exit(1)
     clf = merge_results(clf, {})      # the hashes and the results taken over
 
     # --- Classify new rows ---
@@ -855,6 +860,10 @@ if __name__ == "__main__":
         help=f"number of requests per batch (default: {BATCH_SIZE})",
     )
     parser.add_argument(
+        "--no-paid-requests", action="store_true",
+        help="stop if any notice needs a request to the API (for a rebuild from saved results)",
+    )
+    parser.add_argument(
         "--persist", action="store_true",
         help="save batch records and results to R2 as they arrive (production only)",
     )
@@ -884,5 +893,6 @@ if __name__ == "__main__":
         mode=args.mode,
         batch_size=args.batch_size,
         persist_to_r2=args.persist,
+        no_paid_requests=args.no_paid_requests,
         poll_timeout=args.poll_timeout,
     )

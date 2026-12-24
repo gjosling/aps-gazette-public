@@ -10,7 +10,7 @@ build continues.
 Entry points
 ------------
   validate_release(df, expectations) -> list[Finding]
-      Release-file checks (1a–1i, 2, 5–11). Called from 06_build_release.py with
+      Release-file checks (1a–1i, 2, 5–12). Called from 06_build_release.py with
       the post-dedup DataFrame before writing output, and again from the end of
       07_clean_text.py (where description_clean exists, so check 6 can run).
       Callers exit 1 if any returned finding is FAIL.
@@ -43,6 +43,7 @@ from pathlib import Path
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import contact_check
 import redaction
 
 # ── Paths ───────────────────────────────────────────────────────────────────────
@@ -532,7 +533,8 @@ def check_contact_details(df, exp) -> list:         # 11
     """No contact detail is left in any text column after 07_clean_text.py.
 
     Skipped before that step, when description_clean does not exist. Uses
-    redaction.residual, whose patterns are separate from the ones that redact.
+    redaction.residual, which looks for the same number formats as the redaction. It shows
+    that the redaction ran. Check 12 looks for what the redaction does not know.
     Findings name the column, the kind and vacancy numbers, never the value."""
     if "description_clean" not in df.columns:
         print("  SKIP  contact details: redaction runs in 07_clean_text.py")
@@ -548,6 +550,30 @@ def check_contact_details(df, exp) -> list:         # 11
         for kind, vns in hits.items():
             findings.append(Finding(FAIL, f"contact details in {col}",
                                     f"{kind}: {len(vns):,} rows, e.g. {', '.join(vns[:3])}"))
+    return findings
+
+
+def check_contacts_independently(df, exp) -> list:         # 12
+    """Contact details that contact_check.py finds. That module shares no pattern and no word
+    list with redaction.py. Skipped before 07_clean_text.py. Findings never show the value."""
+    if "description_clean" not in df.columns:
+        return []
+    findings = []
+    for col in redaction.FREE_TEXT_COLUMNS + redaction.FIELD_COLUMNS:
+        if col not in df.columns:
+            continue
+        field = col not in redaction.FREE_TEXT_COLUMNS
+        hits: dict = {}
+        for vn, value in zip(df["vacancy_no"], df[col]):
+            for kind in contact_check.numbers_left(value, structured=field):
+                hits.setdefault(kind, {})[vn] = True
+        for kind, vns in hits.items():
+            findings.append(Finding(FAIL, f"independent contact check, {col}",
+                                    f"{kind}: {len(vns):,} rows, e.g. {', '.join(list(vns)[:3])}"))
+    names = contact_check.names_left(df) if "description" in df.columns else []
+    if names:
+        findings.append(Finding(FAIL, "independent contact check, names",
+                                f"beside a redacted detail: {len(names):,} rows, e.g. {', '.join(names[:3])}"))
     return findings
 
 
@@ -576,6 +602,7 @@ def validate_release(df, expectations) -> list:
     contact = check_contact_details(df, expectations)   # prints its own SKIP line
     if "description_clean" in df.columns:
         _report("contact details", contact, findings)
+        _report("independent contact check", check_contacts_independently(df, expectations), findings)
     # check 6 prints its own SKIP line when description_clean is absent
     bp = check_boilerplate_residual(df, expectations)
     if "description_clean" in df.columns:

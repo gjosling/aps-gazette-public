@@ -419,6 +419,16 @@ class Classify(Case):
     def classified(self):
         return int(pd.read_parquet("data/job_family_classifications.parquet")["job_family"].notna().sum())
 
+    def test_no_paid_requests(self):
+        api = Api()
+        with self.assertRaises(SystemExit):
+            self.go(api, notices(3), no_paid_requests=True)
+        self.assertEqual((api.paid, self.written), (0, []))
+        self.go(api, notices(3), mode="batch")
+        paid = api.paid
+        self.go(api, notices(3), no_paid_requests=True)      # everything has a result
+        self.assertEqual((api.paid, len(self.written)), (paid, 2))
+
     def test_open_batch_is_collected_and_not_paid_twice(self):
         api = Api(status="in_progress")
         self.go(api, notices(5), mode="batch")            # time limit reached, batch still open
@@ -589,6 +599,17 @@ class Release(Case):
             "findings": [{"severity": "FAIL", "label": "duplicate vacancy_no", "detail": "2"}]})
         self.assertIn("withheld", title)
         self.assertIn("duplicate vacancy_no", text)
+
+    def test_rebuild_reaches_no_source_and_pays_for_nothing(self):
+        workflow = (ROOT / ".github/workflows/update_dataset.yml").read_text()
+        steps = {re.search(r"id: (\w+)", s)[1]: s for s in workflow.split("      - name: ") if "        id: " in s}
+        for step in ("reconcile", "download", "parse", "save_state"):
+            self.assertIn("if: env.MODE == 'candidate' || env.MODE == 'weekly'\n", steps[step], step)
+        self.assertIn("steps.reconcile.outcome == 'success'", steps["archive"])
+        self.assertIn("steps.archive.outcome == 'success'", steps["save_acquisition"])
+        self.assertIn("if: env.MODE == 'weekly' || env.MODE == 'publish-candidate'\n", steps["publish"])
+        self.assertIn("--no-paid-requests", steps["classify"])
+        self.assertIn("inputs.mode != 'rebuild-candidate' && secrets.ANTHROPIC_API_KEY", workflow)
 
     def test_workflow_and_messages_agree(self):
         workflow = (ROOT / ".github/workflows/update_dataset.yml").read_text()

@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "candidate: build and check, publish nothing. publish-candidate: publish a stored candidate. weekly: all steps"
+        description: "candidate: acquire, build and check, publish nothing. rebuild-candidate: the same from saved state only, no acquisition and no paid request. publish-candidate: publish a stored candidate. weekly: all steps"
         type: choice
-        options: [candidate, publish-candidate, weekly]
+        options: [candidate, rebuild-candidate, publish-candidate, weekly]
         default: candidate
       full_reparse:
         description: "Parse every archived PDF again (after a parser change)"
@@ -43,7 +43,8 @@ jobs:
       MODE:                        ${{ inputs.mode || 'weekly' }}
       FULL_REPARSE:                ${{ inputs.full_reparse || 'false' }}
       CANDIDATE_ID:                ${{ inputs.candidate_id }}
-      ANTHROPIC_API_KEY:           ${{ secrets.ANTHROPIC_API_KEY }}
+      # Empty for a rebuild, so that it cannot send a paid request.
+      ANTHROPIC_API_KEY:           ${{ inputs.mode != 'rebuild-candidate' && secrets.ANTHROPIC_API_KEY || '' }}
       R2_ACCOUNT_ID:               ${{ secrets.R2_ACCOUNT_ID }}
       R2_PRIVATE_ACCESS_KEY_ID:    ${{ secrets.R2_PRIVATE_ACCESS_KEY_ID }}
       R2_PRIVATE_SECRET_ACCESS_KEY: ${{ secrets.R2_PRIVATE_SECRET_ACCESS_KEY }}
@@ -77,14 +78,14 @@ jobs:
       # ── Acquisition ────────────────────────────────────────────────────────
       - name: Reconcile with the R2 archive
         id: reconcile
-        if: env.MODE != 'publish-candidate'
+        if: env.MODE == 'candidate' || env.MODE == 'weekly'
         run: |
           if [ "$FULL_REPARSE" = "true" ]; then ALL=--all; fi
           uv run python pipeline/r2_sync.py reconcile $ALL
 
       - name: Download new gazettes
         id: download
-        if: env.MODE != 'publish-candidate'
+        if: env.MODE == 'candidate' || env.MODE == 'weekly'
         run: uv run python pipeline/01_download.py --year-start 2020 --year-end $(date +%Y)
 
       # These two also run after a failed or cancelled download, to keep what arrived.
@@ -101,7 +102,7 @@ jobs:
       # ── Processing ─────────────────────────────────────────────────────────
       - name: Parse PDFs
         id: parse
-        if: env.MODE != 'publish-candidate'
+        if: env.MODE == 'candidate' || env.MODE == 'weekly'
         run: |
           if [ "$FULL_REPARSE" = "true" ]; then FULL=--full; fi
           uv run python pipeline/02_parse.py batch $FULL
@@ -113,7 +114,7 @@ jobs:
 
       - name: Save state
         id: save_state
-        if: env.MODE != 'publish-candidate'
+        if: env.MODE == 'candidate' || env.MODE == 'weekly'
         run: uv run python pipeline/r2_sync.py push-state
 
       # ── Candidate ──────────────────────────────────────────────────────────
@@ -132,7 +133,11 @@ jobs:
         if: env.MODE != 'publish-candidate'
         run: |
           set -e
-          uv run python pipeline/08_classify_job_family.py --persist
+          if [ "$MODE" = "rebuild-candidate" ]; then
+            uv run python pipeline/08_classify_job_family.py --no-paid-requests
+          else
+            uv run python pipeline/08_classify_job_family.py --persist
+          fi
           uv run python pipeline/09_check_coverage.py
 
       - name: Fetch the stored candidate
@@ -157,7 +162,7 @@ jobs:
       # ── Publication ────────────────────────────────────────────────────────
       - name: Publish
         id: publish
-        if: env.MODE != 'candidate'
+        if: env.MODE == 'weekly' || env.MODE == 'publish-candidate'
         run: uv run python pipeline/r2_sync.py publish
 
       # ── Always ─────────────────────────────────────────────────────────────
