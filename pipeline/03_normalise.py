@@ -34,30 +34,34 @@ import pandas as pd
 RAW_PATH = Path("data/gazette_vacancies_raw.parquet")
 OUT_PATH = Path("data/gazette_vacancies_normalised.parquet")
 
-def _parse_salary_min(s) -> float | None:
-    """First $X amount in salary string; $1 is skipped by the regex — see Guard 5."""
-    if not s or pd.isna(s):
-        return None
-    m = re.search(r'\$(\d[\d,]+)', str(s))
-    if not m:
-        return None
-    try:
-        return float(m.group(1).replace(',', ''))
-    except ValueError:
-        return None
+_FIGURE = r'\$\s*(\d[\d,]*(?:\.\d+)?)'
+_SALARY_RANGE_RE  = re.compile(rf'^\s*(?:{_FIGURE})?\s*[-–]\s*(?:{_FIGURE})?\s*$')
+_SALARY_FIGURE_RE = re.compile(_FIGURE)
 
 
-def _parse_salary_max(s) -> float | None:
-    """Second $X in a min–max range; None for single-figure salary strings."""
-    if not s or pd.isna(s):
-        return None
-    m = re.search(r'\$(\d[\d,]+)\s*[-–]\s*\$(\d[\d,]+)', str(s))
-    if not m:
-        return None
-    try:
-        return float(m.group(2).replace(',', ''))
-    except ValueError:
-        return None
+def _parse_salary(s) -> tuple[float | None, float | None]:
+    """(min, max) of a printed salary. Either side of a range can be absent.
+
+    "$95,000 - $110,000", "$95000.50 - $110000.75", "$95,000 -" and "- $110,000" are
+    ranges. Any other text gives its first figure as the minimum. A figure below $10
+    is a placeholder ("$0 - $110,000", "$1 - $100"), not a rate, and a range that
+    starts with a placeholder and ends below $1,000 has no usable figure at all.
+    """
+    if not isinstance(s, str):
+        return None, None
+    m = _SALARY_RANGE_RE.match(s)
+    if m:
+        figures = m.groups()
+    else:
+        first = _SALARY_FIGURE_RE.search(s)
+        figures = (first.group(1) if first else None, None)
+    low, high = (float(f.replace(',', '')) if f else None for f in figures)
+    placeholder = low is not None and low < 10
+    if placeholder:
+        low = None
+    if high is not None and (high < 10 or (placeholder and high < 1_000)):
+        high = None
+    return low, high
 
 
 def _parse_closing_date(raw) -> date | None:
@@ -153,8 +157,9 @@ def run(dry_run: bool = False) -> None:
 
     # ── salary_min / salary_max ───────────────────────────────────────────
 
-    df['salary_min'] = df['salary'].apply(_parse_salary_min)
-    df['salary_max'] = df['salary'].apply(_parse_salary_max)
+    parsed = [_parse_salary(v) for v in df['salary']]
+    df['salary_min'] = pd.Series([p[0] for p in parsed], index=df.index, dtype='float64')
+    df['salary_max'] = pd.Series([p[1] for p in parsed], index=df.index, dtype='float64')
     print(f"salary_min: {df['salary_min'].notna().sum():,} non-null")
     print(f"salary_max: {df['salary_max'].notna().sum():,} non-null")
 
@@ -189,12 +194,7 @@ def run(dry_run: bool = False) -> None:
     print(f"Guard 4 (mixed hourly/annual):      {mixed.sum():3d} rows → salary_min = None")
     df.loc[mixed, 'salary_min'] = None
 
-    # Guard 5: single-digit dollar start ("$1 - $100").
-    # The regex skips $1 (only one digit) and picks up $100 as salary_min.
-    # Detected by checking the raw salary string directly.
-    single_digit = df['salary'].str.match(r'^\$[1-9]\s*[-–]', na=False)
-    print(f"Guard 5 ($[1-9] start pattern):     {single_digit.sum():3d} rows → salary_min = None")
-    df.loc[single_digit, 'salary_min'] = None
+    # Guard 5 (placeholder start, "$1 - $100") is part of _parse_salary.
 
     # ── closing_date ──────────────────────────────────────────────────────
 

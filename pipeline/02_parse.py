@@ -30,7 +30,7 @@ the next run redoes exactly those PDFs.
 
 Pass --full to ignore the parse log and reparse every PDF in data/pdfs/,
 replacing any existing parquet. Use this after parser changes to rebuild from
-the archived PDFs (see r2_sync.py pull-pdfs).
+the archived PDFs (r2_sync.py reconcile --all).
 
 Fields extracted (raw — no salary parsing or normalisation):
     gazette_id, gazette_date, gazette_type, vacancy_no, agency, division, branch,
@@ -43,8 +43,6 @@ Known limitations:
       from the division will be split: agency gets line 1, division gets line 2.
       Resolved downstream by the agency crosswalk (04_build_crosswalk.py /
       05_apply_crosswalk.py).
-    - ~1% of notices link to external recruitment systems with no description
-      text in the PDF. These will have description = None.
     - description contains the full free-text body including boilerplate
       ("About the agency", "Notes", etc.). The Position Contact section
       (officer name, phone, email) is excluded — the parser stops at the
@@ -236,6 +234,55 @@ _BLEED_RE = re.compile(
     r'^(?:' + '|'.join(re.escape(l.replace('\n', ' ')) for l in FIELD_LABELS) + r')  '
 )
 
+# The link belongs to the "Job Description" label only when it follows closely (short
+# headings may stand between). A link further down is part of the description.
+MAX_LINK_OFFSET = 300
+
+_DESCRIPTION_END = (
+    '\nTo Apply\n', '\nPosition Contact\n',
+    '\nAgency Recruitment Site\n', '\nThis notice is part',
+)
+
+
+def _cut_at_sentinel(text):
+    """Drop everything from the first section after the description, contacts included."""
+    for sentinel in _DESCRIPTION_END:
+        idx = text.find(sentinel)
+        if idx >= 0:
+            text = text[:idx]
+    return text
+
+
+def recover_split_description(text):
+    """
+    Description of a notice whose "Job Description" label was broken up.
+
+    pdftotext prints the label column between the lines of the value column, so the
+    label arrives as "Job\\n<first line>\\nDescription <rest>", or shares its line with
+    the link. No standalone label line exists then. Take the text after the Agency
+    Website field and remove the label words and the leading link. Returns None if no
+    part of the label is there.
+    """
+    m = re.search(r'^Agency Website\n+(?:(?:https?://|www\.)\S+\n+)?', text, re.MULTILINE)
+    if not m:
+        return None
+    body = _cut_at_sentinel('\n' + text[m.end():])
+    if re.match(r'\s*Job Description\b', body):
+        body = re.sub(r'^\s*Job Description\b', '', body)
+    elif re.search(r'\nJob\n', body[:600]):
+        body = re.sub(r'\nJob\n', '\n', body, count=1)
+        body = re.sub(r'(?:(?<=\n)|(?<=[a-z]))Description(?=[ \n]|$)', '', body, count=1)
+    else:
+        return None
+    lines = body.split('\n')
+    while lines and (
+        not lines[0].strip(' \u2022')
+        or (len(lines[0].split()) <= 4 and re.search(r'https?://|www\.|\S+@\S+\.\S|\w\.[a-z]{2,}/', lines[0]))
+    ):
+        lines.pop(0)
+    return ' '.join(' '.join(lines).split()) or None
+
+
 def extract_description(text):
     """
     Extract free-text job description.
@@ -253,21 +300,13 @@ def extract_description(text):
 
     after_label = text[jd_match.end():]
     link_match = LINK_RE.search(after_label)
-    if link_match:
+    if link_match and len(' '.join(after_label[:link_match.start()].split())) <= MAX_LINK_OFFSET:
         after_link = after_label[link_match.end():].lstrip('\n')
     else:
-        # No URL anchor — description starts immediately (e.g. AHL format).
+        # No link near the label — description starts immediately (e.g. AHL format).
         after_link = after_label.lstrip('\n')
 
-    for sentinel in [
-        '\nTo Apply\n', '\nPosition Contact\n',
-        '\nAgency Recruitment Site\n', '\nThis notice is part'
-    ]:
-        idx = after_link.find(sentinel)
-        if idx >= 0:
-            after_link = after_link[:idx]
-
-    description = after_link.strip()
+    description = _cut_at_sentinel(after_link).strip()
     return ' '.join(description.split()) if description else None
 
 FOOTER_BOILERPLATE = (
@@ -405,6 +444,14 @@ def parse_notice(text, gazette_id, gazette_date):
         'agency_website':             extract_field(text_clean, 'Agency Website'),
         'description':        extract_description(text_clean),
     }
+
+    if result['description'] is None:
+        result['description'] = recover_split_description(text_clean)
+
+    # The field holds one link. Anything after it is the notice body, contact section
+    # included, which ran on because the next label was broken up.
+    if result['agency_website']:
+        result['agency_website'] = result['agency_website'].split()[0]
 
     LABEL_NAMES = {l.replace('\n', ' ') for l in FIELD_LABELS}
     for key in ('classification', 'position_number', 'office_arrangement',
@@ -547,7 +594,19 @@ def parse_gazette_batch(batch_size: int | None = None, full: bool = False) -> No
         (manifest['gazette_type'].isin(PARSE_TYPES))
     ].copy()
 
+    before: dict[str, int] = {}
     if full:
+        # --full replaces everything, so check first that nothing is missing. It also
+        # must not lose a notice that the previous parser found.
+        absent = [f for f in downloadable['filename'] if not (PDF_DIR / f).exists()]
+        if absent:
+            print(f"Full reparse refused: {len(absent)} PDF(s) of the manifest are not in "
+                  f"{PDF_DIR}, e.g. {absent[0]}. Run r2_sync.py reconcile --all.", file=sys.stderr)
+            sys.exit(1)
+        if PARSE_LOG_PATH.exists():
+            log = pd.read_csv(PARSE_LOG_PATH)
+            log = log[log['status'] == 'parsed']
+            before = dict(zip(log['filename'], log['record_count'].astype(int)))
         already_parsed: set[str] = set()
         if PARSE_LOG_PATH.exists():
             PARSE_LOG_PATH.unlink()
@@ -577,6 +636,16 @@ def parse_gazette_batch(batch_size: int | None = None, full: bool = False) -> No
     if not full and PARQUET_PATH.exists():
         existing_df = pd.read_parquet(PARQUET_PATH)
         existing_df['gazette_date'] = pd.to_datetime(existing_df['gazette_date'])
+        # Rows of a pending PDF can be there already, if a run stopped after it saved the
+        # parquet and before it saved the log. Drop them, so that parsing again replaces
+        # them and does not duplicate them.
+        key = ['gazette_id', 'gazette_date', 'gazette_type']
+        redo = pending[key].copy()
+        redo['gazette_date'] = pd.to_datetime(redo['gazette_date'])
+        stale = pd.MultiIndex.from_frame(existing_df[key]).isin(pd.MultiIndex.from_frame(redo))
+        if stale.any():
+            print(f"Replacing {int(stale.sum()):,} rows saved by an interrupted run")
+            existing_df = existing_df[~stale].reset_index(drop=True)
         print(f"Existing parquet:             {len(existing_df):,} rows")
     elif full and PARQUET_PATH.exists():
         print(f"Full reparse: replacing {PARQUET_PATH}")
@@ -694,6 +763,15 @@ def parse_gazette_batch(batch_size: int | None = None, full: bool = False) -> No
         print(f"Total in parquet: {total_rows:,} rows → {PARQUET_PATH}")
     if n_errors:
         print(f"Errors: {n_errors}", file=sys.stderr)
+
+    if full:
+        log = pd.read_csv(PARSE_LOG_PATH)
+        after = dict(zip(log['filename'], log['record_count'].astype(int)))
+        fewer = [f for f, n in before.items() if after.get(f, 0) < n]
+        if fewer or n_errors:
+            print(f"Full reparse failed: {len(fewer)} PDF(s) gave fewer notices than before "
+                  f"and {n_errors} gave an error, e.g. {(fewer or ['see above'])[0]}", file=sys.stderr)
+            sys.exit(1)
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(

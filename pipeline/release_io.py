@@ -38,7 +38,11 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-DATASET_VERSION = "1.10.0"   # see version policy above
+DATASET_VERSION = "1.11.0"   # see version policy above
+
+# Version of the column layout alone: names, order and types. Bump it with any change to
+# them; a consumer compares it before it reads a file. 1 is the 37-column layout of 1.10.0.
+SCHEMA_VERSION = "1"
 
 RELEASE_DIR  = Path("data/release")
 PARQUET_PATH = RELEASE_DIR / "aps_gazette_vacancies.parquet"
@@ -103,6 +107,12 @@ def _boilerplate_method_version() -> str:
     )
 
 
+def _redaction_method_version() -> str:
+    return _load_module_constant(
+        "redaction.py", "REDACTION_METHOD_VERSION", "_redaction_method_mod"
+    )
+
+
 def _job_family_prompt_version() -> str:
     return _load_module_constant(
         "08_classify_job_family.py", "PROMPT_VERSION", "_job_family_prompt_mod"
@@ -115,10 +125,12 @@ def build_metadata(stage: str) -> dict[str, str]:
     """Return the build-provenance fields for a given pipeline stage (all strings)."""
     return {
         "dataset_version":            DATASET_VERSION,
+        "schema_version":             SCHEMA_VERSION,
         "build_timestamp_utc":        datetime.now(timezone.utc).isoformat(),
         "git_sha":                    _git_sha(),
         "poppler_version":            _poppler_version(),
         "boilerplate_method_version": _boilerplate_method_version(),
+        "redaction_method_version":   _redaction_method_version(),
         "job_family_prompt_version":  _job_family_prompt_version(),
         "pipeline_stage":             stage,
         "row_count":                  "",   # filled in by write_release once df is known
@@ -137,9 +149,16 @@ def _sha256_file(path: Path, chunk_size: int = 1 << 20) -> str:
 
 # ── Write path ─────────────────────────────────────────────────────────────────
 
-def write_release(df: pd.DataFrame, stage: str) -> None:
-    """Write the release parquet (with embedded metadata) + csv.gz + sidecar JSON."""
-    RELEASE_DIR.mkdir(parents=True, exist_ok=True)
+def write_release(df: pd.DataFrame, stage: str, out_dir: Path = RELEASE_DIR) -> None:
+    """Write the release parquet (with embedded metadata) + csv.gz + sidecar JSON.
+
+    out_dir other than the default is for a release candidate: r2_sync.py publishes
+    only from RELEASE_DIR."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    parquet_path, csv_path, meta_path = (
+        out_dir / p.name for p in (PARQUET_PATH, CSV_PATH, META_PATH)
+    )
 
     meta = build_metadata(stage)
     meta["row_count"] = str(len(df))
@@ -148,6 +167,11 @@ def write_release(df: pd.DataFrame, stage: str) -> None:
     # Also read by r2_sync.check_publish_guard as the candidate corpus watermark.
     meta["corpus_max_gazette_date"] = (
         str(pd.to_datetime(df["gazette_date"]).max().date())
+        if "gazette_date" in df.columns and len(df) else ""
+    )
+
+    meta["corpus_min_gazette_date"] = (
+        str(pd.to_datetime(df["gazette_date"]).min().date())
         if "gazette_date" in df.columns and len(df) else ""
     )
 
@@ -160,14 +184,14 @@ def write_release(df: pd.DataFrame, stage: str) -> None:
         **(table.schema.metadata or {}),
         **{k.encode(): v.encode() for k, v in kv.items()},
     })
-    pq.write_table(table, PARQUET_PATH)
+    pq.write_table(table, parquet_path)
 
-    df.to_csv(CSV_PATH, index=False, compression="gzip")
+    df.to_csv(csv_path, index=False, compression="gzip")
 
     # Sidecar: same fields plus per-file bytes + sha256 (hashed after writing).
     files = [
         {"key": path.name, "bytes": path.stat().st_size, "sha256": _sha256_file(path)}
-        for path in (PARQUET_PATH, CSV_PATH)
+        for path in (parquet_path, csv_path)
     ]
     sidecar = {**meta, "files": files}
-    META_PATH.write_text(json.dumps(sidecar, indent=2) + "\n")
+    meta_path.write_text(json.dumps(sidecar, indent=2) + "\n")

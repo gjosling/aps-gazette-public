@@ -1,83 +1,55 @@
 #!/usr/bin/env python3
 """
-r2_sync.py — Sync pipeline state and release files with Cloudflare R2.
+r2_sync.py — The only code that reads or writes the production state in Cloudflare R2.
 
-Used by CI to persist state across runs. Local pipeline scripts (01–06) are
-unaffected — they only read and write data/ on disk. This script is the CI
-wrapper that bookends each run:
+Private R2 holds the authoritative state: the manifest, hash ledger, parse log, raw
+parquet, job family classifications, record of paid classification batches, and the PDF
+archive. The files in a local data/ folder are copies. Production is the GitHub Actions
+workflow: every command that writes to R2 refuses to run anywhere else, and needs the lock.
 
-  pull       (start of run)  R2 → local  Restore manifest, parse log, and
-                                          accumulated raw parquet so the pipeline
-                                          only processes files it hasn't seen before.
+Order in a run (.github/workflows/update_dataset.yml):
 
-  push-pdfs  (after download) local → R2  Archive new PDFs to the private bucket
-                                          under pdfs/. Idempotent — already-archived
-                                          PDFs are skipped by sha256 comparison. Also
-                                          records each PDF's hash in the ledger
-                                          (data/pdf_hashes.csv), which backs the
-                                          gazette_pdf_sha256 release column.
+  lock              Take locks/production.json. One run writes at a time, whatever starts it.
+  pull              R2 → local state. Records the version (ETag) of each object.
+  reconcile         Compare manifest and pdfs/. A PDF that R2 holds is never requested from
+                    the source again; one that R2 lost is. Restores to data/pdfs/ the PDFs
+                    that still need parsing, or all of them with --all (full reparse).
+  push-pdfs         Archive new PDFs under pdfs/ and record their hashes in the ledger.
+  push-state        Save state so that the next run resumes from it. Refuses if another
+                    writer changed an object since pull, or if the state would shrink.
+  previous          Fetch the current public release, for 10_check_release.py.
+  store-candidate   Save the built release and its check report in the private bucket.
+  fetch-candidate   Restore a stored candidate, to publish exactly what was reviewed.
+  publish           Copy the release to the public bucket. Refuses a release that
+                    10_check_release.py did not pass, and one that would lose rows.
+  unlock            Release the lock.
 
-  hash-pdfs  (manual only)   local only   Hash data/pdfs/ into the ledger without
-                                          touching R2. --all re-hashes everything;
-                                          the default covers only PDFs the ledger
-                                          does not yet know. Used for the backfill
-                                          and after a local-only download.
+Read-only from any computer: pull, previous, fetch-candidate, status, and --dry-run.
+hash-pdfs is local only and never touches R2.
 
-  push       (end of run)    local → R2  Persist updated state files and publish
-                                          the release parquet, CSV, sidecar JSON and
-                                          changelog. Also writes a dated snapshot of
-                                          the published release (see below).
+SAFETY: this script never deletes anything from R2.
 
-  pull-pdfs  (manual only)   R2 → local  Restore the full PDF archive from R2 to
-                                          data/pdfs/. Used before a full reparse;
-                                          never called in normal CI.
-
-Pull is graceful: missing objects (first run, or partial state) are skipped
-without error. Push is idempotent: each object's local SHA-256 is compared with
-the `sha256` user-metadata stamped on the remote object (S3 ETags are not content
-hashes for multipart uploads, so they are not used); a file whose hash already
-matches the remote is skipped, otherwise it is uploaded with the hash stamped as
-metadata. Objects uploaded before this scheme existed have no sha256 metadata and
-re-upload once to become stamped.
-
-Dated snapshots (R2-versioning substitute): Cloudflare R2 has no object
-versioning, so after each push the release parquet, its sidecar JSON, and the
-private classifications parquet are additionally copied to
-snapshots/<name>-YYYYMMDD.<ext> (current UTC date). Re-running push the same day
-overwrites that day's snapshot — the last build of a day wins. Snapshots are kept
-indefinitely; this script deletes nothing, ever.
-
-Two buckets, separate credentials, shared Cloudflare account:
-  Private  pipeline state (manifest, parse log, raw parquet) and PDF archive
-  Public   release files (parquet, CSV)
+Dated copies of the state (private) and of each published release (public) are kept under
+snapshots/<name>-YYYYMMDD.<ext>. A second run on the same UTC day overwrites that day's.
 
 Required environment variables:
-    R2_ACCOUNT_ID                Cloudflare account ID (shared; builds endpoint URL)
-    R2_PRIVATE_ACCESS_KEY_ID     Access key for the private bucket
-    R2_PRIVATE_SECRET_ACCESS_KEY Secret key for the private bucket
-    R2_PRIVATE_BUCKET            Private bucket name
-    R2_PUBLIC_ACCESS_KEY_ID      Access key for the public bucket
-    R2_PUBLIC_SECRET_ACCESS_KEY  Secret key for the public bucket
-    R2_PUBLIC_BUCKET             Public bucket name
-
-Usage:
-    python pipeline/r2_sync.py pull [--dry-run]
-    python pipeline/r2_sync.py push-pdfs [--dry-run]
-    python pipeline/r2_sync.py push [--dry-run] [--force-stale]
-    python pipeline/r2_sync.py pull-pdfs [--dry-run]
-    python pipeline/r2_sync.py hash-pdfs [--all] [--dry-run]
+    R2_ACCOUNT_ID
+    R2_PRIVATE_ACCESS_KEY_ID, R2_PRIVATE_SECRET_ACCESS_KEY, R2_PRIVATE_BUCKET
+    R2_PUBLIC_ACCESS_KEY_ID,  R2_PUBLIC_SECRET_ACCESS_KEY,  R2_PUBLIC_BUCKET
 """
 
 import argparse
+import csv
 import hashlib
 import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import boto3
+import pandas as pd
 from boto3.s3.transfer import TransferConfig
 from dotenv import load_dotenv
 
@@ -86,23 +58,31 @@ import pdf_ledger
 
 load_dotenv()
 
-# Pull: (r2_key, local_path) — missing R2 objects are skipped silently.
-PULL_PRIVATE = [
-    ("manifest.csv",                          "data/manifest.csv"),
-    ("pdf_hashes.csv",                        "data/pdf_hashes.csv"),
-    ("parse_log.csv",                         "data/parse_log.csv"),
-    ("gazette_vacancies_raw.parquet",         "data/gazette_vacancies_raw.parquet"),
-    ("job_family_classifications.parquet",    "data/job_family_classifications.parquet"),
+# State: (name in R2, local path). Uploaded in this order: rows before the log that says
+# they are parsed, so a stop in between makes 02_parse.py parse those PDFs again and
+# replace the rows. The other order would lose them without a sign.
+STATE = [
+    ("gazette_vacancies_raw.parquet",      "data/gazette_vacancies_raw.parquet"),
+    ("parse_log.csv",                      "data/parse_log.csv"),
+    ("pdf_hashes.csv",                     "data/pdf_hashes.csv"),
+    ("manifest.csv",                       "data/manifest.csv"),
+    ("job_family_classifications.parquet", "data/job_family_classifications.parquet"),
+    ("job_family_batches.json",            "data/job_family_batches.json"),
 ]
+GROUPS = {
+    "acquisition":    ["pdf_hashes.csv", "manifest.csv"],
+    "classification": ["job_family_classifications.parquet", "job_family_batches.json"],
+    "all":            [name for name, _ in STATE],
+}
+ETAGS_PATH = Path("data/r2_state_etags.json")   # version of each object at the last pull
+LOCK_KEY   = "locks/production.json"
+LOCK_HOURS = 6      # longest possible job on a GitHub runner; older locks are abandoned
 
-# Push private: (local_path, r2_key) — missing local files are skipped with a warning.
-PUSH_PRIVATE = [
-    ("data/manifest.csv",                          "manifest.csv"),
-    ("data/pdf_hashes.csv",                        "pdf_hashes.csv"),
-    ("data/parse_log.csv",                         "parse_log.csv"),
-    ("data/gazette_vacancies_raw.parquet",         "gazette_vacancies_raw.parquet"),
-    ("data/job_family_classifications.parquet",    "job_family_classifications.parquet"),
-]
+RELEASE_FILES = ["aps_gazette_vacancies.parquet", "aps_gazette_vacancies.csv.gz",
+                 "aps_gazette_vacancies.meta.json"]
+RELEASE_DIR   = Path("data/release")
+PREVIOUS_DIR  = Path("data/previous")
+CHECK_REPORT  = Path("data/release_check.json")
 
 # Push public: (local_path, r2_key)
 PUSH_PUBLIC = [
@@ -221,24 +201,300 @@ def _push_one(s3, bucket: str, local: str, r2_key: str, dry_run: bool,
     return f"pushed ({mb:.1f} MB): {r2_key}"
 
 
-def pull(dry_run: bool = False) -> None:
+# ── Who may write ─────────────────────────────────────────────────────────────
+
+def _run_id() -> str:
+    return f"{os.environ.get('GITHUB_RUN_ID', 'local')}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
+
+
+def _stop(message: str):
+    print(f"\n{message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def _require_production(dry_run: bool = False) -> None:
+    if not dry_run and os.environ.get("GITHUB_ACTIONS") != "true":
+        _stop("Refused: only the GitHub Actions workflow writes to R2. See CLAUDE.md.")
+
+
+def _private():
     _check_env("R2_ACCOUNT_ID",
                "R2_PRIVATE_ACCESS_KEY_ID", "R2_PRIVATE_SECRET_ACCESS_KEY", "R2_PRIVATE_BUCKET")
-    s3     = _s3_client("R2_PRIVATE_ACCESS_KEY_ID", "R2_PRIVATE_SECRET_ACCESS_KEY")
-    bucket = os.environ["R2_PRIVATE_BUCKET"]
+    return (_s3_client("R2_PRIVATE_ACCESS_KEY_ID", "R2_PRIVATE_SECRET_ACCESS_KEY"),
+            os.environ["R2_PRIVATE_BUCKET"])
+
+
+def _public():
+    _check_env("R2_ACCOUNT_ID",
+               "R2_PUBLIC_ACCESS_KEY_ID", "R2_PUBLIC_SECRET_ACCESS_KEY", "R2_PUBLIC_BUCKET")
+    return (_s3_client("R2_PUBLIC_ACCESS_KEY_ID", "R2_PUBLIC_SECRET_ACCESS_KEY"),
+            os.environ["R2_PUBLIC_BUCKET"])
+
+
+def _error_code(e: Exception) -> str:
+    return str(getattr(e, "response", {}).get("Error", {}).get("Code", ""))
+
+
+def _read(s3, bucket: str, key: str) -> tuple:
+    """Return (body, ETag), or (None, None) if the object does not exist."""
+    try:
+        r = s3.get_object(Bucket=bucket, Key=key)
+        return r["Body"].read(), r["ETag"].strip('"')
+    except Exception as e:
+        if _error_code(e) in ("404", "NoSuchKey"):
+            return None, None
+        raise
+
+
+def _etag(s3, bucket: str, key: str) -> str | None:
+    try:
+        return s3.head_object(Bucket=bucket, Key=key)["ETag"].strip('"')
+    except Exception as e:
+        if _error_code(e) in ("404", "NoSuchKey"):
+            return None
+        raise
+
+
+def lock() -> None:
+    """Take the production lock, or stop. The write is conditional, so of two runs that
+    try at the same moment only one succeeds. A crashed run's lock expires."""
+    _require_production()
+    s3, bucket = _private()
+    now = datetime.now(timezone.utc)
+    body, etag = _read(s3, bucket, LOCK_KEY)
+    condition = {"IfNoneMatch": "*"}
+    if body is not None:
+        held = json.loads(body)
+        if held.get("state") == "held" and held["run"] != _run_id() \
+                and datetime.fromisoformat(held["expires"]) > now:
+            _stop(f"Refused: run {held['run']} holds the production lock until {held['expires']}.")
+        condition = {"IfMatch": etag}
+    new = {"state": "held", "run": _run_id(), "since": now.isoformat(),
+           "expires": (now + timedelta(hours=LOCK_HOURS)).isoformat()}
+    try:
+        s3.put_object(Bucket=bucket, Key=LOCK_KEY, Body=json.dumps(new).encode(), **condition)
+    except Exception as e:
+        if _error_code(e) in ("412", "PreconditionFailed", "409", "ConditionalRequestConflict"):
+            _stop("Refused: another run took the production lock at the same moment.")
+        raise
+    print(f"Lock taken by run {new['run']}.")
+
+
+def unlock() -> None:
+    _require_production()
+    s3, bucket = _private()
+    body, etag = _read(s3, bucket, LOCK_KEY)
+    if body is None or json.loads(body).get("run") != _run_id():
+        print("This run does not hold the lock. Nothing to release.")
+        return
+    s3.put_object(Bucket=bucket, Key=LOCK_KEY, IfMatch=etag,
+                  Body=json.dumps({"state": "released", "run": _run_id()}).encode())
+    print("Lock released.")
+
+
+def _require_lock(s3, bucket: str) -> None:
+    body, _ = _read(s3, bucket, LOCK_KEY)
+    held = json.loads(body) if body else {}
+    if held.get("state") != "held" or held.get("run") != _run_id():
+        _stop("Refused: this run does not hold the production lock.")
+
+
+# ── State ─────────────────────────────────────────────────────────────────────
+
+def pull(dry_run: bool = False) -> None:
+    s3, bucket = _private()
+    etags = {}
+    for name, local in STATE:
+        etags[name] = _etag(s3, bucket, name)
+        if etags[name] is None:
+            print(f"  skip (not in R2): {name}")
+            continue
+        print(f"  {_pull_one(s3, bucket, name, local, dry_run)}")
+        if not dry_run and _etag(s3, bucket, name) != etags[name]:
+            _stop(f"{name} changed in R2 during the download. Run again.")
+    if not dry_run:
+        ETAGS_PATH.write_text(json.dumps(etags, indent=2) + "\n")
+    print("\nPull complete.")
+
+
+def _keys(path: Path, name: str) -> set | dict:
+    """What a state file must not lose: a set of keys, or {key: count}."""
+    if name == "manifest.csv":
+        d = pd.read_csv(path, dtype=str, keep_default_na=False)
+        return set(d.loc[d["status"] == "downloaded", "filename"])
+    if name == "parse_log.csv":
+        d = pd.read_csv(path)
+        d = d[d["status"] == "parsed"]
+        return dict(zip(d["filename"], d["record_count"].astype(int)))
+    if name == "pdf_hashes.csv":
+        return set(pd.read_csv(path)["filename"])
+    if name == "job_family_classifications.parquet":
+        d = pd.read_parquet(path, columns=["gazette_id", "vacancy_no", "job_family"])
+        d = d[d["job_family"].notna()]
+        return set(d["gazette_id"].astype(str) + "||" + d["vacancy_no"].astype(str))
+    if name == "job_family_batches.json":
+        return {b["id"] for b in json.loads(Path(path).read_text()) if b.get("id")}
+    return set()
+
+
+def check_state_guard(s3, bucket: str, names: list) -> list:
+    """Failures that mean the local state must not replace the state in R2."""
+    failures = []
+    etags = json.loads(ETAGS_PATH.read_text()) if ETAGS_PATH.exists() else None
+    if etags is None:
+        return ["no record of a pull: the local state has no known origin"]
+    local = dict((n, Path(p)) for n, p in STATE)
+    for name in names:
+        if not local[name].exists():
+            if etags.get(name):
+                failures.append(f"{name} is in R2 but not here")
+            continue
+        if _etag(s3, bucket, name) != etags.get(name):
+            failures.append(f"{name} was changed in R2 by another writer after this run pulled it")
+            continue
+        if etags.get(name) is None or name == "gazette_vacancies_raw.parquet":
+            continue
+        remote_file = Path(f"data/.remote-{name}")
+        try:
+            s3.download_file(Bucket=bucket, Key=name, Filename=str(remote_file))
+            old, new = _keys(remote_file, name), _keys(local[name], name)
+        finally:
+            remote_file.unlink(missing_ok=True)
+        lost = set(old) - set(new)
+        if isinstance(old, dict):
+            lost |= {k for k in old if new.get(k, 0) < old[k]}
+        if lost:
+            failures.append(f"{name} would lose {len(lost):,} entries, e.g. {sorted(lost)[0]}")
+    # The raw parquet is checked through the log: validation.py --raw proves that the two
+    # agree, and the log may not lose a PDF or a notice.
+    if "gazette_vacancies_raw.parquet" in names and local["gazette_vacancies_raw.parquet"].exists():
+        import pyarrow.parquet as pq
+        rows = pq.ParquetFile(local["gazette_vacancies_raw.parquet"]).metadata.num_rows
+        logged = sum(_keys(local["parse_log.csv"], "parse_log.csv").values())
+        if rows != logged:
+            failures.append(f"raw parquet has {rows:,} rows but the parse log counts {logged:,}")
+    return failures
+
+
+def push_state(group: str = "all", dry_run: bool = False) -> None:
+    _require_production(dry_run)
+    s3, bucket = _private()
+    if not dry_run:
+        _require_lock(s3, bucket)
+    names = GROUPS[group]
+    failures = check_state_guard(s3, bucket, names)
+    for f in failures:
+        print(f"  - {f}")
+    if failures and not dry_run:
+        _stop("State not saved. R2 is unchanged.")
+    etags = json.loads(ETAGS_PATH.read_text()) if ETAGS_PATH.exists() else {}
+    day = datetime.now(timezone.utc).strftime("%Y%m%d")
+    for name, local in STATE:
+        if name not in names or not Path(local).exists():
+            continue
+        print(f"  [private] {_push_one(s3, bucket, local, name, dry_run)}")
+        if not dry_run:
+            etags[name] = _etag(s3, bucket, name)
+            ETAGS_PATH.write_text(json.dumps(etags, indent=2) + "\n")
+        if group == "all":
+            stem, ext = name.split(".", 1)
+            print(f"  [private] {_push_one(s3, bucket, local, f'snapshots/{stem}-{day}.{ext}', dry_run)}")
+    print("\nState saved." if not dry_run else "\nDry run complete.")
+
+
+# ── Archive and manifest ──────────────────────────────────────────────────────
+
+_PDF_RE = re.compile(r"^(PS\d+) (Weekly|Daily) Gazette \w+ (?:\((Vacancy|Outcome) Notices\) )? ?- "
+                     r"(\d{2}) (\w+) (\d{4})\.pdf$")
+
+
+def describe_pdf(filename: str) -> dict | None:
+    """Manifest fields from an APSC file name, or None if it does not follow the pattern."""
+    m = _PDF_RE.match(filename)
+    if not m or m.group(5) not in _MONTHS:
+        return None
+    kind = ("daily" if m.group(2) == "Daily" else
+            {"Vacancy": "weekly_vacancy", "Outcome": "weekly_outcome", None: "weekly_old"}[m.group(3)])
+    return {"gazette_date": f"{m.group(6)}-{_MONTHS[m.group(5)]:02d}-{m.group(4)}",
+            "gazette_id": m.group(1), "gazette_type": kind, "filename": filename,
+            "url": "https://s3-ap-southeast-2.amazonaws.com/apsc.gazette/" + filename.replace(" ", "+"),
+            "status": "downloaded"}
+
+
+def reconcile_manifest(rows: list, archived: set) -> tuple:
+    """Return (rows, notes): the manifest corrected to what the archive really holds.
+
+    - A PDF in R2 that no row names, from a run that stopped before it saved the
+      manifest, is recorded as downloaded. The other types expected for that date get an
+      error row, so that 01_download.py still looks for them.
+    - A row whose PDF is not in R2 becomes an error row, so that it is fetched again.
+    """
+    notes, table = [], {(r["gazette_date"], r["gazette_type"]): dict(r) for r in rows}
+    for r in table.values():
+        if r["status"] == "downloaded" and r["filename"] not in archived:
+            r["status"] = "error"
+            notes.append(f"not in R2, to be fetched again: {r['filename']}")
+    named = {r["filename"] for r in rows}
+    for filename in sorted(archived - named):
+        new = describe_pdf(filename)
+        if new is None:
+            notes.append(f"in R2 with an unknown name, ignored: {filename}")
+            continue
+        day, key = new["gazette_date"], (new["gazette_date"], new["gazette_type"])
+        if table.get(key, {}).get("status") == "downloaded":
+            continue      # a second copy under another PS number
+        first = not any(k[0] == day and r["status"] == "downloaded" for k, r in table.items())
+        table.pop((day, "none"), None)
+        table[key] = new
+        notes.append(f"already in R2, not requested again: {filename}")
+        if first:
+            expected = ["daily"] + (["weekly_vacancy", "weekly_outcome"]
+                                    if date.fromisoformat(day).weekday() == 3 else [])
+            for kind in expected:
+                table.setdefault((day, kind), {**new, "gazette_id": "", "gazette_type": kind,
+                                               "filename": "", "url": "", "status": "error"})
+    return sorted(table.values(), key=lambda r: (r["gazette_date"], r["gazette_type"])), notes
+
+
+def reconcile(everything: bool = False, dry_run: bool = False) -> None:
+    s3, bucket = _private()
+    archived = {k[len("pdfs/"):] for k in _list_keys(s3, bucket, "pdfs/") if k.endswith(".pdf")}
+    path = Path("data/manifest.csv")
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        fields, rows = reader.fieldnames, list(reader)
+    rows, notes = reconcile_manifest(rows, archived)
+    print(f"R2 archive: {len(archived):,} PDFs. Manifest corrections: {len(notes)}")
+    for n in notes:
+        print(f"  {n}")
+    log = _keys(Path("data/parse_log.csv"), "parse_log.csv") if Path("data/parse_log.csv").exists() else {}
+    wanted = [r["filename"] for r in rows if r["status"] == "downloaded"
+              and r["gazette_type"] != "weekly_outcome" and (everything or r["filename"] not in log)]
+    print(f"PDFs to restore for parsing: {len(wanted):,}")
     if dry_run:
-        print("Mode: dry run\n")
-    for r2_key, local in PULL_PRIVATE:
-        print(f"  {_pull_one(s3, bucket, r2_key, local, dry_run)}")
-    print()
-    print("Pull complete.")
+        return
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    ledger, bad = pdf_ledger.load(), []
+    Path("data/pdfs").mkdir(parents=True, exist_ok=True)
+    for name in wanted:
+        dest = Path("data/pdfs") / name
+        if not dest.exists():
+            s3.download_file(Bucket=bucket, Key=f"pdfs/{name}", Filename=str(dest))
+        if name in ledger and pdf_ledger.sha256_file(dest) != ledger[name][0]:
+            bad.append(name)
+    if bad:
+        _stop(f"{len(bad)} restored PDF(s) do not match the hash ledger, e.g. {bad[0]}")
+    print("Reconcile complete.")
 
 
 def push_pdfs(dry_run: bool = False) -> None:
-    _check_env("R2_ACCOUNT_ID",
-               "R2_PRIVATE_ACCESS_KEY_ID", "R2_PRIVATE_SECRET_ACCESS_KEY", "R2_PRIVATE_BUCKET")
-    s3     = _s3_client("R2_PRIVATE_ACCESS_KEY_ID", "R2_PRIVATE_SECRET_ACCESS_KEY")
-    bucket = os.environ["R2_PRIVATE_BUCKET"]
+    _require_production(dry_run)
+    s3, bucket = _private()
+    if not dry_run:
+        _require_lock(s3, bucket)
 
     pdf_dir = Path("data/pdfs")
     if not pdf_dir.exists():
@@ -305,32 +561,6 @@ def hash_pdfs(all_files: bool = False, dry_run: bool = False) -> None:
     entries = pdf_ledger.hash_dir(pdf_dir, only_missing=not all_files)
     print(f"  hashed {len(entries):,} file(s)")
     _update_ledger(entries, dry_run)
-
-
-def pull_pdfs(dry_run: bool = False) -> None:
-    """Download all archived PDFs from R2 to data/pdfs/. Used before a full reparse."""
-    _check_env("R2_ACCOUNT_ID",
-               "R2_PRIVATE_ACCESS_KEY_ID", "R2_PRIVATE_SECRET_ACCESS_KEY", "R2_PRIVATE_BUCKET")
-    s3     = _s3_client("R2_PRIVATE_ACCESS_KEY_ID", "R2_PRIVATE_SECRET_ACCESS_KEY")
-    bucket = os.environ["R2_PRIVATE_BUCKET"]
-
-    paginator = s3.get_paginator("list_objects_v2")
-    keys = [
-        obj["Key"]
-        for page in paginator.paginate(Bucket=bucket, Prefix="pdfs/")
-        for obj in page.get("Contents", [])
-    ]
-    print(f"Found {len(keys)} archived PDFs in R2 pdfs/")
-    if dry_run:
-        print("Mode: dry run\n")
-
-    for key in keys:
-        local = f"data/{key}"   # data/pdfs/<filename>.pdf
-        print(f"  {_pull_one(s3, bucket, key, local, dry_run)}")
-
-    print()
-    print("Pull PDFs complete.")
-
 
 
 # ── Publish guard ──────────────────────────────────────────────────────────────
@@ -466,212 +696,134 @@ def check_publish_guard(s3_pub, bkt_pub, s3_priv, bkt_priv) -> list:
     return failures
 
 
-# ── Ledger guard ───────────────────────────────────────────────────────────────
-#
-# data/pdf_hashes.csv is private state, and the publish guard above does not cover
-# private state — its two watermarks are the published snapshots and the pdfs/
-# archive. That leaves the ledger exposed to exactly the 1.8.0 failure: a stale
-# working copy pushed over newer remote state, silently. Merge-not-rewrite makes an
-# in-process run unable to shrink the ledger, but it cannot help a working copy that
-# was already stale when the run started (or one that never pulled).
-#
-# So: before push writes anything, read the REMOTE ledger and refuse if the local
-# one has fewer rows, or has lost a filename the remote holds. The ledger only ever
-# grows, so either is a regression. Override with --force-stale, the same shape as
-# the publish guard.
+# ── Release ───────────────────────────────────────────────────────────────────
+
+def previous(dry_run: bool = False) -> None:
+    """Fetch the current public release to data/previous/."""
+    s3, bucket = _public()
+    for name in ("aps_gazette_vacancies.parquet", "aps_gazette_vacancies.meta.json"):
+        print(f"  {_pull_one(s3, bucket, f'gazette/{name}', str(PREVIOUS_DIR / name), dry_run)}")
 
 
-def _read_remote_ledger(s3, bucket: str):
-    """Return (row_count, {filenames}) for the remote ledger.
-
-    (None, None)     no remote ledger yet — first push, nothing to regress against.
-    ("unreadable", …) present but unparsable — the caller treats this as a failure:
-                     an object we cannot read is one we cannot prove we are not
-                     truncating, and silence is what made 2026-08-25 invisible.
-    """
-    import csv as _csv
-    import io as _io
-    try:
-        body = s3.get_object(Bucket=bucket, Key="pdf_hashes.csv")["Body"].read()
-    except Exception as e:
-        code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
-        if code in ("404", "NoSuchKey"):
-            return None, None
-        return "unreadable", str(e)
-    try:
-        rows = list(_csv.DictReader(_io.StringIO(body.decode())))
-        return len(rows), {r["filename"] for r in rows}
-    except Exception as e:                                   # pragma: no cover
-        return "unreadable", str(e)
-
-
-def check_ledger_guard(s3_priv, bkt_priv) -> list:
-    """Refuse to push a hash ledger that is smaller than the one already in R2."""
-    print("  -- ledger guard --")
-    local_path = Path("data/pdf_hashes.csv")
-    if not local_path.exists():
-        print("     no local ledger — push will skip it, remote untouched")
-        return []
-
-    local = pdf_ledger.load(local_path)
-    remote_n, remote_names = _read_remote_ledger(s3_priv, bkt_priv)
-
-    if remote_n is None:
-        print(f"     remote: none yet — first push of {len(local):,} PDFs")
-        return []
-    if remote_n == "unreadable":
-        print(f"     remote ledger unreadable: {remote_names}")
-        return ["remote pdf_hashes.csv exists but could not be read — refusing to "
-                "overwrite state that cannot be compared"]
-
-    print(f"     remote ledger: {remote_n:,} PDFs   local: {len(local):,}")
+def release_is_checked() -> list:
+    """Failures that mean the files in data/release/ are not a complete, checked release."""
+    paths = [RELEASE_DIR / n for n in RELEASE_FILES]
+    absent = [str(p) for p in paths + [CHECK_REPORT] if not p.exists()]
+    if absent:
+        return [f"missing: {', '.join(absent)}"]
+    meta, report = json.loads(paths[2].read_text()), json.loads(CHECK_REPORT.read_text())
     failures = []
-    if len(local) < remote_n:
-        failures.append(
-            f"pdf_hashes.csv has {len(local):,} rows locally but {remote_n:,} in R2 — "
-            f"pushing would drop {remote_n - len(local):,} PDF hashes (stale working "
-            f"copy? run `r2_sync.py pull` first)"
-        )
-    lost = remote_names - set(local)
-    if lost:
-        ex = ", ".join(sorted(lost)[:3])
-        failures.append(
-            f"pdf_hashes.csv is missing {len(lost):,} filename(s) present in R2 "
-            f"(e.g. {ex}) — the ledger only ever grows"
-        )
-    print("     VERDICT: " + ("clear" if not failures else "BLOCKED"))
-    for f in failures:
-        print(f"       - {f}")
+    if meta.get("pipeline_stage") != "08_classify_job_family":
+        failures.append(f"pipeline_stage is {meta.get('pipeline_stage')}, not the last build step")
+    for entry in meta["files"]:
+        if _sha256_file(RELEASE_DIR / entry["key"]) != entry["sha256"]:
+            failures.append(f"{entry['key']} does not match its .meta.json")
+    if report.get("parquet_sha256") != meta["files"][0]["sha256"]:
+        failures.append("the check report is for another build")
+    elif report.get("verdict") != "pass":
+        failures.append("10_check_release.py did not pass this build")
     return failures
 
 
-def push(dry_run: bool = False, force_stale: bool = False) -> None:
-    _check_env("R2_ACCOUNT_ID",
-               "R2_PRIVATE_ACCESS_KEY_ID", "R2_PRIVATE_SECRET_ACCESS_KEY", "R2_PRIVATE_BUCKET",
-               "R2_PUBLIC_ACCESS_KEY_ID",  "R2_PUBLIC_SECRET_ACCESS_KEY",  "R2_PUBLIC_BUCKET")
-    s3_priv = _s3_client("R2_PRIVATE_ACCESS_KEY_ID", "R2_PRIVATE_SECRET_ACCESS_KEY")
-    s3_pub  = _s3_client("R2_PUBLIC_ACCESS_KEY_ID",  "R2_PUBLIC_SECRET_ACCESS_KEY")
-    bkt_priv = os.environ["R2_PRIVATE_BUCKET"]
-    bkt_pub  = os.environ["R2_PUBLIC_BUCKET"]
-    if dry_run:
-        print("Mode: dry run\n")
+def store_candidate(dry_run: bool = False) -> None:
+    """Save the build and its report, passed or not, under candidates/<run>/ (private)."""
+    _require_production(dry_run)
+    s3, bucket = _private()
+    if not dry_run:
+        _require_lock(s3, bucket)
+    for path in [RELEASE_DIR / n for n in RELEASE_FILES] + [CHECK_REPORT]:
+        print(f"  [private] {_push_one(s3, bucket, str(path), f'candidates/{_run_id()}/{path.name}', dry_run)}")
+    print(f"\nCandidate id: {_run_id()}")
 
-    # Guards first: nothing is written until the release clears both watermarks and
-    # the private hash ledger is shown not to be regressing.
+
+def fetch_candidate(candidate: str, dry_run: bool = False) -> None:
+    if not re.fullmatch(r"\d+-\d+", candidate or ""):
+        _stop("Give a candidate id such as 41016707788-1.")
+    s3, bucket = _private()
+    for path in [RELEASE_DIR / n for n in RELEASE_FILES] + [CHECK_REPORT]:
+        key = f"candidates/{candidate}/{path.name}"
+        if _etag(s3, bucket, key) is None:
+            _stop(f"Not in R2: {key}")
+        print(f"  {_pull_one(s3, bucket, key, str(path), dry_run)}")
+
+
+def publish(dry_run: bool = False, force_stale: bool = False) -> None:
+    _require_production(dry_run)
+    s3_priv, bkt_priv = _private()
+    s3_pub, bkt_pub = _public()
+    if not dry_run:
+        _require_lock(s3_priv, bkt_priv)
+    incomplete = release_is_checked()
+    if incomplete:
+        for f in incomplete:
+            print(f"  - {f}")
+        _stop("Not published. The public release is unchanged.")
     failures = check_publish_guard(s3_pub, bkt_pub, s3_priv, bkt_priv)
-    print()
-    failures += check_ledger_guard(s3_priv, bkt_priv)
-    if failures:
-        if force_stale:
-            print("\n  --force-stale given: publishing anyway.\n")
-        elif dry_run:
-            print("\n  Dry run: a real push would be BLOCKED here.\n")
-        else:
-            print("\nPush aborted. Rebuild from a current corpus, or pass "
-                  "--force-stale if this regression is intended.", file=sys.stderr)
-            sys.exit(1)
-    print()
-
-    total_mb = 0.0
-    print("  -- private --")
-    for local, r2_key in PUSH_PRIVATE:
-        msg = _push_one(s3_priv, bkt_priv, local, r2_key, dry_run)
-        print(f"  [private] {msg}")
-        if msg.startswith("pushed"):
-            total_mb += Path(local).stat().st_size / 1e6
-
-    # ── Dated snapshots (R2-versioning substitute; kept indefinitely) ───────────
-    # Copy to snapshots/<name>-YYYYMMDD.<ext>. Unconditional for the date:
-    # same-day re-runs overwrite that day's snapshot.
-    #
-    # DESTINATION IS PER-ROW, never a default. The release parquet and its sidecar
-    # are public artefacts and their snapshots are public; the raw parquet,
-    # manifest, parse log and classifications are private pipeline state and their
-    # snapshots MUST stay in the private bucket. Each row names its own client and
-    # bucket so a new entry cannot inherit the wrong one by position.
-    #
-    # The raw parquet, manifest and parse log were previously un-snapshotted. That
-    # is why the 2026-08-25 incident was a rebuild from PDFs rather than a restore:
-    # the single mutable copy of each had already been overwritten. Retention is
-    # deliberately unbounded — a rolling window's failure mode is a cliff, and the
-    # cliff is exactly that incident.
-    #
-    # ORDER MATTERS: snapshots are written BEFORE the public release, because
-    # they are the authority check_publish_guard reads. If a push dies between
-    # the two, the watermark is higher than what is live — conservative, so the
-    # next guard over-blocks rather than going blind. The reverse order would
-    # publish rows no immutable record covers.
-    date = datetime.now(timezone.utc).strftime("%Y%m%d")
-    snapshots = [
-        (s3_pub,  bkt_pub,  "data/release/aps_gazette_vacancies.parquet",   f"snapshots/aps_gazette_vacancies-{date}.parquet"),
-        (s3_pub,  bkt_pub,  "data/release/aps_gazette_vacancies.meta.json", f"snapshots/aps_gazette_vacancies-{date}.meta.json"),
-        (s3_priv, bkt_priv, "data/job_family_classifications.parquet",      f"snapshots/job_family_classifications-{date}.parquet"),
-        (s3_priv, bkt_priv, "data/gazette_vacancies_raw.parquet",           f"snapshots/gazette_vacancies_raw-{date}.parquet"),
-        (s3_priv, bkt_priv, "data/manifest.csv",                            f"snapshots/manifest-{date}.csv"),
-        (s3_priv, bkt_priv, "data/pdf_hashes.csv",                          f"snapshots/pdf_hashes-{date}.csv"),
-        (s3_priv, bkt_priv, "data/parse_log.csv",                           f"snapshots/parse_log-{date}.csv"),
-    ]
-    print("  -- snapshots --")
-    for s3, bkt, local, r2_key in snapshots:
-        dest = "public " if bkt == bkt_pub else "private"
-        msg = _push_one(s3, bkt, local, r2_key, dry_run)
-        print(f"  [{dest}] {msg}")
-        if msg.startswith("pushed"):
-            total_mb += Path(local).stat().st_size / 1e6
-
-    print("  -- public --")
-    for local, r2_key in PUSH_PUBLIC:
-        msg = _push_one(s3_pub, bkt_pub, local, r2_key, dry_run)
-        print(f"  [public ] {msg}")
-        if msg.startswith("pushed"):
-            total_mb += Path(local).stat().st_size / 1e6
+    if failures and not force_stale and not dry_run:
+        _stop("Not published: the release is older or smaller than what R2 holds. "
+              "The public release is unchanged.")
+    # Snapshots first: they are what check_publish_guard reads. If the run stops between
+    # the two, the next run sees the higher count and cannot publish fewer rows.
+    day = datetime.now(timezone.utc).strftime("%Y%m%d")
+    for name in ("aps_gazette_vacancies.parquet", "aps_gazette_vacancies.meta.json"):
+        stem, ext = name.split(".", 1)
+        print(f"  [public ] {_push_one(s3_pub, bkt_pub, str(RELEASE_DIR / name), f'snapshots/{stem}-{day}.{ext}', dry_run)}")
+    for local, key in PUSH_PUBLIC:
+        print(f"  [public ] {_push_one(s3_pub, bkt_pub, local, key, dry_run)}")
+    print("\nPublished." if not dry_run else "\nDry run complete.")
 
 
-    print()
-    if dry_run:
-        print("Dry run complete.")
-    else:
-        print(f"Push complete. {total_mb:.1f} MB uploaded this run.")
+def status() -> None:
+    """Read-only summary of the lock, the state, the candidates and the public release."""
+    s3, bucket = _private()
+    body, _ = _read(s3, bucket, LOCK_KEY)
+    print("lock:      ", body.decode() if body else "never taken")
+    for name, _local in STATE:
+        try:
+            h = s3.head_object(Bucket=bucket, Key=name)
+            print(f"state:      {h['LastModified']:%Y-%m-%d %H:%M} {h['ContentLength']:>12,} {name}")
+        except Exception as e:
+            if _error_code(e) not in ("404", "NoSuchKey"):
+                raise
+            print(f"state:      absent {name}")
+    print("archive:    latest issue", _corpus_watermark(s3, bucket))
+    for c in sorted({k.split("/")[1] for k in _list_keys(s3, bucket, "candidates/")}):
+        report, _ = _read(s3, bucket, f"candidates/{c}/{CHECK_REPORT.name}")
+        print(f"candidate:  {c} {json.loads(report)['verdict'] if report else 'no report'}")
+    s3, bucket = _public()
+    meta, _ = _read(s3, bucket, "gazette/aps_gazette_vacancies.meta.json")
+    m = json.loads(meta)
+    print(f"public:     {m['dataset_version']} built {m['build_timestamp_utc'][:16]} "
+          f"{int(m['row_count']):,} rows to {m['corpus_max_gazette_date']}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Sync pipeline state and release files with Cloudflare R2."
-    )
-    parser.add_argument(
-        "direction",
-        choices=["pull", "push-pdfs", "push", "pull-pdfs", "hash-pdfs"],
-        help=(
-            "pull: R2 → local (run before pipeline).  "
-            "push-pdfs: archive PDFs to private R2 (run after download).  "
-            "push: local → R2 (run after pipeline).  "
-            "pull-pdfs: restore full PDF archive (manual, before full reparse).  "
-            "hash-pdfs: hash data/pdfs/ into the hash ledger, no R2 access."
-        ),
-    )
-    parser.add_argument(
-        "--dry-run", action="store_true",
-        help="print what would be transferred without actually transferring",
-    )
-    parser.add_argument(
-        "--all", action="store_true",
-        help="hash-pdfs only: re-hash every local PDF rather than just those the "
-             "ledger does not yet cover (this is what detects a reissued PDF)",
-    )
-    parser.add_argument(
-        "--force-stale", action="store_true",
-        help="publish even if the release fails the staleness guard (push only). "
-             "Only for a deliberate, understood regression — read the guard output first",
-    )
+        description="Read and write the production state in Cloudflare R2. See the docstring.")
+    parser.add_argument("command", choices=[
+        "lock", "pull", "reconcile", "push-pdfs", "push-state", "previous", "store-candidate",
+        "fetch-candidate", "publish", "unlock", "status", "hash-pdfs"])
+    parser.add_argument("--dry-run", action="store_true", help="change nothing in R2")
+    parser.add_argument("--all", action="store_true",
+                        help="reconcile: restore every PDF. hash-pdfs: hash every PDF again")
+    parser.add_argument("--group", choices=list(GROUPS), default="all",
+                        help="push-state: which part of the state to save")
+    parser.add_argument("--candidate", help="fetch-candidate: the id printed by store-candidate")
+    parser.add_argument("--force-stale", action="store_true",
+                        help="publish a release that is older or smaller. Only for a "
+                             "deliberate, understood regression")
     args = parser.parse_args()
-
-    if args.direction == "pull":
-        pull(dry_run=args.dry_run)
-    elif args.direction == "push-pdfs":
-        push_pdfs(dry_run=args.dry_run)
-    elif args.direction == "push":
-        push(dry_run=args.dry_run, force_stale=args.force_stale)
-    elif args.direction == "hash-pdfs":
-        hash_pdfs(all_files=args.all, dry_run=args.dry_run)
-    else:
-        pull_pdfs(dry_run=args.dry_run)
+    {
+        "lock":            lock,
+        "unlock":          unlock,
+        "status":          status,
+        "pull":            lambda: pull(args.dry_run),
+        "reconcile":       lambda: reconcile(args.all, args.dry_run),
+        "push-pdfs":       lambda: push_pdfs(args.dry_run),
+        "push-state":      lambda: push_state(args.group, args.dry_run),
+        "previous":        lambda: previous(args.dry_run),
+        "store-candidate": lambda: store_candidate(args.dry_run),
+        "fetch-candidate": lambda: fetch_candidate(args.candidate, args.dry_run),
+        "publish":         lambda: publish(args.dry_run, args.force_stale),
+        "hash-pdfs":       lambda: hash_pdfs(args.all, args.dry_run),
+    }[args.command]()

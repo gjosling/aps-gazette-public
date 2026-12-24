@@ -42,15 +42,11 @@ agency_canonical = "__GLOBAL__".
 
 Ads with null description get null description_clean.
 
-PII redaction (applied after boilerplate stripping)
----------------------------------------------------
-Email addresses (something@domain.tld) are replaced with [email redacted].
-Australian phone numbers in all common formats are replaced with [phone redacted].
-Contact officer names are replaced with [name redacted] when a title-case name
-(2–4 words, each capitalised) follows "please contact", "contact officer", or
-"for enquiries". Names not in title case are not caught.
-Redaction is applied to description, description_clean, and duties_text.
-Redaction is idempotent: running the step twice produces the same result.
+Contact-detail redaction (applied after boilerplate stripping)
+--------------------------------------------------------------
+redaction.py holds the rules and their limits. It covers every text column of the
+release, not only the descriptions, and is idempotent. The release check for residual
+contact details (validation.py, check 11) runs after it and blocks publication.
 
 Usage
 -----
@@ -80,6 +76,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validation
 import release_io
+import redaction
 
 PARQUET_PATH  = Path("data/release/aps_gazette_vacancies.parquet")
 CSV_PATH      = Path("data/release/aps_gazette_vacancies.csv.gz")
@@ -224,49 +221,6 @@ def normalise_title(title: str) -> str:
     t = _TITLE_YEAR_RE.sub("", t)
     t = re.sub(r"[^\w\s]", " ", t)
     return re.sub(r"\s+", " ", t).strip()
-
-
-# ── PII redaction ─────────────────────────────────────────────────────────────
-
-_EMAIL_RE = re.compile(r'[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}')
-
-_PHONE_RE = re.compile(
-    r'(?:'
-    r'\+61[\s\-.]?4\d{2}[\s\-.]?\d{3}[\s\-.]?\d{3}'    # +61 4XX XXX XXX
-    r'|04\d{2}[\s\-.]?\d{3}[\s\-.]?\d{3}'               # 04XX XXX XXX
-    r'|\+61[\s\-.]?\d[\s\-.]?\d{4}[\s\-.]?\d{4}'        # +61 X XXXX XXXX
-    r'|\(\s*0\d\s*\)[\s\-.]?\d{4}[\s\-.]?\d{4}'         # (0X) XXXX XXXX
-    r'|0\d[\s\-.]?\d{4}[\s\-.]?\d{4}'                   # 0X XXXX XXXX
-    r'|1[38]00[\s\-.]?\d{3}[\s\-.]?\d{3}'               # 1800/1300 XXX XXX
-    r'|13[\s\-.]?\d{2}[\s\-.]?\d{2}'                    # 13 XX XX
-    r')'
-)
-
-_CONTACT_NAME_RE = re.compile(
-    r'(?:please\s+contact|contact\s+officer|for\s+enquiries)'
-    r'[\s:,\-–]*'
-    r'(?!officer\b)'
-    r'([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3})',
-    re.IGNORECASE,
-)
-
-_PII_COLS = ["description", "description_clean", "duties_text"]
-
-
-def _redact_contact_name(m: re.Match) -> str:
-    name = m.group(1)
-    if not all(w[0].isupper() for w in name.split()):
-        return m.group(0)
-    return m.group(0)[: -len(name)] + "[name redacted]"
-
-
-def redact_pii(text: str | None) -> str | None:
-    if not isinstance(text, str):
-        return text
-    text = _EMAIL_RE.sub("[email redacted]", text)
-    text = _PHONE_RE.sub("[phone redacted]", text)
-    text = _CONTACT_NAME_RE.sub(_redact_contact_name, text)
-    return text
 
 
 # ── Protected-phrase guard (spec 09 B.1) ────────────────────────────────────────
@@ -627,18 +581,12 @@ def run(
     print(f"Audit CSV → {dated_audit}  ({len(audit_df):,} rows)")
     print(f"  {audit_df['flagged'].sum():,} flagged  |  {(~audit_df['flagged']).sum():,} rescued by title-diversity guard\n")
 
-    # ── PII redaction ─────────────────────────────────────────────────────────
+    # ── Contact-detail redaction ─────────────────────────────────────────────────────────
 
-    print("Redacting PII...")
-    rows_before = {col: df[col].copy() for col in _PII_COLS if col in df.columns}
-    for col in _PII_COLS:
-        if col in df.columns:
-            df[col] = df[col].map(redact_pii)
-
-    for col, before in rows_before.items():
-        # NaN != NaN is True in pandas, so this slightly overstates changes in null-heavy columns.
-        n_changed = (df[col] != before).sum()
-        print(f"  {col}: {n_changed:,} rows changed")
+    print("Redacting contact details...")
+    for col, n_changed in redaction.redact_frame(df).items():
+        if n_changed:
+            print(f"  {col}: {n_changed:,} rows changed")
     print()
 
     # ── Column placement: description_clean immediately after description ───────

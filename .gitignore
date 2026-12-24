@@ -12,7 +12,11 @@ data/release/
 data/manifest.csv
 data/parse_log.csv
 data/pdf_hashes.csv
-data/classify_batch_ids.json
+data/job_family_batches.json
+data/r2_state_etags.json
+data/acquisition_report.json
+data/release_check.json
+data/previous/
 data/diagnostics/
 data/r2_pdf_listing.txt
 

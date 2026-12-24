@@ -6,6 +6,15 @@ Probes the public APSC S3 bucket for gazette PDFs and downloads them to
 data/pdfs/. Maintains data/manifest.csv to track what has been downloaded;
 skips dates already recorded in the manifest (pass --no-skip to re-probe).
 
+Manifest status of a row:
+    downloaded  the PDF is held
+    not_found   every probe of the date got the answer "no such file"
+    error       a probe or a download failed, so nothing is known. Never a permanent
+                skip: the next run tries the date again, whatever its age.
+
+A PDF already in data/pdfs/ (r2_sync.py reconcile restores them from R2) is recorded
+without a request. data/acquisition_report.json tells later steps what is unresolved.
+
 The APSC S3 bucket is public — no credentials required.
 
 Usage:
@@ -21,6 +30,7 @@ Usage:
 
 import argparse
 import csv
+import json
 import math
 import sys
 import time
@@ -40,6 +50,7 @@ REPROBE_WINDOW_DAYS = 28
 
 MANIFEST_PATH = Path("data/manifest.csv")
 PDF_DIR = Path("data/pdfs")
+REPORT_PATH = Path("data/acquisition_report.json")
 
 MANIFEST_FIELDS = [
     "gazette_date", "gazette_id", "gazette_type",
@@ -130,26 +141,42 @@ def _save_manifest(entries: dict) -> None:
         writer.writeheader()
         writer.writerows(rows)
 
-def _head(url: str, session: requests.Session, timeout: int = 15) -> bool:
+def _head(url: str, session: requests.Session, timeout: int = 15) -> str:
+    """Probe one URL. Returns found, absent, denied or failed.
+
+    S3 can answer 403 for a key that does not exist, so 403 is "denied": run_download
+    reads it as absent only if the host served another file in the same run."""
     try:
-        r = session.head(url, timeout=timeout, allow_redirects=True)
-        return r.status_code == 200
+        code = session.head(url, timeout=timeout, allow_redirects=True).status_code
     except requests.RequestException:
-        return False
+        return "failed"
+    return {200: "found", 404: "absent", 403: "denied"}.get(code, "failed")
 
 
 def _download(url: str, dest: Path, session: requests.Session) -> bool:
-    """Download url to dest with 3 retries and 5-second backoff."""
+    """Download url to dest with 3 retries and 5-second backoff.
+
+    Writes to a .part file and renames it only when the body is a complete PDF, so a
+    broken transfer is never archived or parsed."""
+    part = dest.with_name(dest.name + ".part")
     for attempt in range(3):
         try:
             r = session.get(url, timeout=120, stream=True)
             r.raise_for_status()
             dest.parent.mkdir(parents=True, exist_ok=True)
-            with open(dest, "wb") as f:
+            with open(part, "wb") as f:
                 for chunk in r.iter_content(chunk_size=65_536):
                     f.write(chunk)
+            expected = r.headers.get("Content-Length")
+            if expected and not r.headers.get("Content-Encoding") and int(expected) != part.stat().st_size:
+                raise OSError("incomplete body")
+            with open(part, "rb") as f:
+                if b"%PDF-" not in f.read(1024):
+                    raise OSError("not a PDF")
+            part.replace(dest)
             return True
         except (requests.RequestException, OSError):
+            part.unlink(missing_ok=True)
             if attempt < 2:
                 time.sleep(5 * (attempt + 1))
     return False
@@ -169,27 +196,33 @@ def run_download(
     probe_delay: float = 0.3,
     skip_probed: bool  = True,
     verbose:     bool  = False,
-) -> None:
+) -> int:
+    """Returns the process exit code: 1 when every date it tried ended in an error."""
 
     date_start = max(date(year_start, 1, 1), EARLIEST_DATE)
     date_end   = min(date(year_end,   12, 31), date.today())
 
     manifest = _load_manifest()
 
-    # Skip dates already recorded in the manifest — EXCEPT recent not_found dates,
-    # which are re-probed for REPROBE_WINDOW_DAYS so a PDF uploaded by APSC after
-    # the initial probe is not invisible forever. A not_found date whose
-    # gazette_date falls within the window (>= today - REPROBE_WINDOW_DAYS) is left
-    # out of probed_dates and re-probed; older not_found dates and all typed
-    # entries stay skipped.
+    # Skip dates already recorded in the manifest, except:
+    #   - a date with an error row, whatever its age: nothing is known about it;
+    #   - for REPROBE_WINDOW_DAYS, a not_found date, and a Thursday that has a file but
+    #     no weekly vacancy issue, because APSC can upload after the first probe.
+    held: dict[str, set[str]] = {}
     probed_dates: set[str] = set()
     if skip_probed:
-        reprobe_cutoff = date.today() - timedelta(days=REPROBE_WINDOW_DAYS)
+        cutoff = date.today() - timedelta(days=REPROBE_WINDOW_DAYS)
+        rows: dict[str, list[dict]] = {}
         for row in manifest.values():
-            if (row["status"] == "not_found"
-                    and date.fromisoformat(row["gazette_date"]) >= reprobe_cutoff):
-                continue   # recent not-found: re-probe this run
-            probed_dates.add(row["gazette_date"])
+            rows.setdefault(row["gazette_date"], []).append(row)
+        for day, day_rows in rows.items():
+            held[day] = {r["gazette_type"] for r in day_rows if r["status"] == "downloaded"}
+            d = date.fromisoformat(day)
+            missing = any(r["status"] == "not_found" for r in day_rows) or (
+                d.weekday() == 3 and not held[day] & {"weekly_vacancy", "weekly_old"})
+            if any(r["status"] == "error" for r in day_rows) or (missing and d >= cutoff):
+                continue
+            probed_dates.add(day)
 
     print(f"Range:   {date_start} to {date_end}")
     print(f"Mode:    {'probe only (manifest not updated)' if probe_only else 'probe + download'}")
@@ -198,109 +231,117 @@ def run_download(
 
     n_downloaded = 0
     n_skipped    = 0
-    n_missing    = 0
-    n_errors     = 0
 
     session = requests.Session()
     session.headers["User-Agent"] = "aps-gazette-pipeline/1.0 (public)"
 
+    def entry(day, gazette_type, status, filename="", url=""):
+        return {"gazette_date": day, "gazette_id": filename.split(" ")[0],
+                "gazette_type": gazette_type, "filename": filename, "url": url,
+                "status": status}
+
+    n_dates = 0
+    host_served = False          # the host returned at least one file in this run
+    denied_dates: list[str] = [] # nothing found, and at least one 403
+
     for d in _business_days(date_start, date_end):
-        date_str = str(d)
-
-        if date_str in probed_dates:
+        day = str(d)
+        if day in probed_dates:
             continue
+        n_dates += 1
+        already = held.get(day, set())
+        day_entries: dict[tuple[str, str], dict] = {}
+        unresolved: set[str] = set()   # gazette types with a failed probe
+        denied = False
 
-        candidates  = _candidates(d)
-        found_any   = False
-        date_entries: dict[tuple[str, str], dict] = {}
+        for url, filename, gazette_type in _candidates(d):
+            if gazette_type in already:
+                continue
+            key = (day, gazette_type)
+            dest = PDF_DIR / filename
 
-        for url, filename, gazette_type in candidates:
-            if verbose:
-                print(f"  probe {url}")
-
-            exists = _head(url, session)
-            time.sleep(probe_delay)
-
-            if not exists:
+            if dest.exists() and not probe_only:
+                print(f"{d} | exists: {filename}")
+                n_skipped += 1
+                day_entries[key] = entry(day, gazette_type, "downloaded", filename, url)
                 continue
 
-            found_any = True
-            key = (date_str, gazette_type)
-            gazette_id = filename.split(" ")[0]   # "PS16"
+            if verbose:
+                print(f"  probe {url}")
+            answer = _head(url, session)
+            time.sleep(probe_delay)
+
+            if answer == "failed":
+                unresolved.add(gazette_type)
+            denied = denied or answer == "denied"
+            if answer != "found":
+                continue
+            host_served = True
 
             if probe_only:
                 print(f"{d} | found: {filename}")
-                # probe_only does not update the manifest so the date remains
-                # unrecorded and will be downloaded on the next non-probe run.
-                continue
-
-            dest = PDF_DIR / filename
-
-            if dest.exists():
-                print(f"{d} | exists: {filename}")
-                n_skipped += 1
-                date_entries[key] = {
-                    "gazette_date": date_str,
-                    "gazette_id":   gazette_id,
-                    "gazette_type": gazette_type,
-                    "filename":     filename,
-                    "url":          url,
-                    "status":       "downloaded",
-                }
                 continue
 
             print(f"{d} | downloading: {filename}")
             ok = _download(url, dest, session)
             time.sleep(delay)
-
             if ok:
-                kb = dest.stat().st_size // 1024
-                print(f"     {kb} KB")
+                print(f"     {dest.stat().st_size // 1024} KB")
                 n_downloaded += 1
-                status = "downloaded"
+                day_entries[key] = entry(day, gazette_type, "downloaded", filename, url)
             else:
-                print(f"     ERROR")
-                n_errors += 1
-                status = "error"
+                print("     ERROR")
+                # A complete copy under another PS number is enough for this type.
+                if day_entries.get(key, {}).get("status") != "downloaded":
+                    day_entries[key] = entry(day, gazette_type, "error", filename, url)
 
-            date_entries[key] = {
-                "gazette_date": date_str,
-                "gazette_id":   gazette_id,
-                "gazette_type": gazette_type,
-                "filename":     filename,
-                "url":          url,
-                "status":       status,
-            }
+        if probe_only:
+            continue
 
-        if not probe_only:
-            if not found_any:
-                # Record the date so it is skipped on future runs
-                sentinel_key = (date_str, "none")
-                date_entries[sentinel_key] = {
-                    "gazette_date": date_str,
-                    "gazette_id":   "",
-                    "gazette_type": "none",
-                    "filename":     "",
-                    "url":          "",
-                    "status":       "not_found",
-                }
-                n_missing += 1
-            else:
-                # A re-probe that now finds PDFs: drop any stale not_found
-                # sentinel for this date, else manifest.update would leave the
-                # orphaned (date, "none") row alongside the new typed entries.
-                manifest.pop((date_str, "none"), None)
+        for gazette_type in unresolved:
+            day_entries.setdefault((day, gazette_type), entry(day, gazette_type, "error"))
+        if not day_entries and not already:
+            # A 403 stays an error until the host is seen to serve something.
+            day_entries[(day, "none")] = entry(day, "none", "error" if denied else "not_found")
+            if denied:
+                denied_dates.append(day)
 
-            manifest.update(date_entries)
-            # Save after every date — safe to interrupt and resume
-            _save_manifest(manifest)
+        # Replace what the manifest said about the types not held, so that an old
+        # not_found or error row does not outlive its answer.
+        for key in [k for k in manifest if k[0] == day and manifest[k]["status"] != "downloaded"]:
+            del manifest[key]
+        manifest.update(day_entries)
+        # Save after every date — safe to interrupt and resume
+        _save_manifest(manifest)
+
+    if host_served and denied_dates:
+        for day in denied_dates:
+            manifest[(day, "none")]["status"] = "not_found"
+        _save_manifest(manifest)
+
+    errors = sorted((r["gazette_date"], r["gazette_type"]) for r in manifest.values()
+                    if r["status"] == "error")
+    n_errors  = len(errors)
+    n_missing = sum(r["status"] == "not_found" for r in manifest.values())
+    if not probe_only:
+        REPORT_PATH.write_text(json.dumps({
+            "dates_tried": n_dates, "downloaded": n_downloaded, "already_held": n_skipped,
+            "unresolved": errors}, indent=2) + "\n")
 
     print()
     print(f"Downloaded:  {n_downloaded}")
     print(f"Skipped:     {n_skipped}")
-    print(f"Not found:   {n_missing}")
+    print(f"Not found:   {n_missing} dates in the manifest")
     if n_errors:
-        print(f"Errors:      {n_errors}", file=sys.stderr)
+        print(f"Errors:      {n_errors}, tried again on the next run", file=sys.stderr)
+        for day, gazette_type in errors:
+            print(f"::warning::acquisition unresolved: {day} {gazette_type}")
+    nothing_worked = n_dates and not n_downloaded and not n_skipped and (
+        len({day for day, _ in errors}) >= n_dates)
+    if nothing_worked:
+        print("No date could be resolved: the source did not answer as expected.", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
@@ -339,7 +380,7 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    run_download(
+    sys.exit(run_download(
         year_start  = args.year_start,
         year_end    = args.year_end,
         probe_only  = args.probe_only,
@@ -347,4 +388,4 @@ if __name__ == "__main__":
         probe_delay = args.probe_delay,
         skip_probed = not args.no_skip,
         verbose     = args.verbose,
-    )
+    ))

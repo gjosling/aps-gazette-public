@@ -10,7 +10,7 @@ build continues.
 Entry points
 ------------
   validate_release(df, expectations) -> list[Finding]
-      Release-file checks (1a–1i, 2, 5, 6, 10). Called from 06_build_release.py with
+      Release-file checks (1a–1i, 2, 5–11). Called from 06_build_release.py with
       the post-dedup DataFrame before writing output, and again from the end of
       07_clean_text.py (where description_clean exists, so check 6 can run).
       Callers exit 1 if any returned finding is FAIL.
@@ -41,6 +41,9 @@ from collections import namedtuple
 from pathlib import Path
 
 import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import redaction
 
 # ── Paths ───────────────────────────────────────────────────────────────────────
 
@@ -525,6 +528,29 @@ def check_boilerplate_residual(df, exp) -> list:    # 6
     )]
 
 
+def check_contact_details(df, exp) -> list:         # 11
+    """No contact detail is left in any text column after 07_clean_text.py.
+
+    Skipped before that step, when description_clean does not exist. Uses
+    redaction.residual, whose patterns are separate from the ones that redact.
+    Findings name the column, the kind and vacancy numbers, never the value."""
+    if "description_clean" not in df.columns:
+        print("  SKIP  contact details: redaction runs in 07_clean_text.py")
+        return []
+    findings = []
+    for col in redaction.FREE_TEXT_COLUMNS + redaction.FIELD_COLUMNS:
+        if col not in df.columns:
+            continue
+        hits: dict = {}
+        for vn, value in zip(df["vacancy_no"], df[col]):
+            for kind in redaction.residual(value):
+                hits.setdefault(kind, []).append(vn)
+        for kind, vns in hits.items():
+            findings.append(Finding(FAIL, f"contact details in {col}",
+                                    f"{kind}: {len(vns):,} rows, e.g. {', '.join(vns[:3])}"))
+    return findings
+
+
 def validate_release(df, expectations) -> list:
     """Run every release check, print a report, and return all findings.
 
@@ -547,6 +573,9 @@ def validate_release(df, expectations) -> list:
     _report("posting_kind bounds", check_posting_kind(df, expectations), findings)
     # check 10 prints its own SKIP line while the coverage bound is unset
     _report("pdf provenance", check_pdf_provenance(df, expectations), findings)
+    contact = check_contact_details(df, expectations)   # prints its own SKIP line
+    if "description_clean" in df.columns:
+        _report("contact details", contact, findings)
     # check 6 prints its own SKIP line when description_clean is absent
     bp = check_boilerplate_residual(df, expectations)
     if "description_clean" in df.columns:

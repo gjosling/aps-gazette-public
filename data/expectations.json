@@ -20,5 +20,14 @@
     "min_entry_program": 590, "max_entry_program": 1100,
     "min_bulk_round": 3100, "max_bulk_round": 5700,
     "max_flagged_pct": 10.0
+  },
+  "_release_check": "Bounds of 10_check_release.py, new on 2026-12-24. known_absent_weekly lists Thursdays (YYYY-MM-DD) outside 21 December to 10 January for which APSC issued no weekly gazette.",
+  "release_check": {
+    "known_absent_weekly": [],
+    "max_new_notices_per_week": 600,
+    "max_changed_pct_same_version": 0.5,
+    "max_changed_pct_new_version": 10.0,
+    "max_null_descriptions": 5,
+    "max_unclassified": 20
   }
 }
