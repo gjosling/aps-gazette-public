@@ -59,19 +59,32 @@ not publish it.
 | Messages name the part that failed | `notify.py` |
 
 A 403 answer means "absent" only if the host served another file in the same run. Otherwise it
-is a failed retrieval. The addresses requested, their order, the pauses and the User-Agent are as before.
+is a failed retrieval and is tried again. If every date tried gives 403, the run stops only if a
+weekly issue was due. The addresses requested, their order, the pauses and the User-Agent are as before.
 
 Results on held material and on read-only R2 data, 2026-12-24:
 
-- 46 offline tests pass. They include a stop during batch submission, a lost batch id, a stop in the
+- 48 offline tests pass. They include a stop during batch submission, a lost batch id, a stop in the
   middle of synchronous classification, two runs at the same moment and a stale local state.
 - `reconcile` proposes no change to the production manifest and archive.
 - The release check passes the 1.11.0 candidate as of 30 October. As of 24 December it withholds it,
   because seven weekly issues are absent.
 - With the 1.11.0 text, no stored label changes and no notice of the August release needs a paid call.
 
-Not tested: the workflow on a GitHub runner, and the conditional writes of the lock against real
-R2. Cloudflare documents them. The candidate run tests both before anything is published.
+## Recovery runs so far, 2026-12-24
+
+The recovery is at step 5 of the sequence below. No candidate is stored, nothing is published and no
+classification is paid for yet. `GAZETTE_SCHEDULE` is absent.
+
+- **Run 51523922808** (`full_reparse`): 51 PDFs, 27.1 MB, all seven missing weekly issues. All 2,081 PDFs
+  were parsed again (179,458 rows). State is saved. It stopped at validation: `VN-0774458` has an agency
+  that differs from its division. The pair is now on the approved list.
+- **Run 51534314021**: stopped at the download. Only 23 and 24 December were left, and the host answered
+  403 for them. The downloader stopped too strictly in that case. That is corrected.
+- A test on scratch copies gives 91,576 notices, 1,191 new, none lost, and 1,191 paid classifications.
+
+Do not use `full_reparse` again: the parsed state is complete. The lock works against real R2. The batch
+submission is not tested against the real service.
 
 ## Expected load of the recovery run
 

@@ -137,6 +137,16 @@ def build_metadata(stage: str) -> dict[str, str]:
     }
 
 
+def unresolved_dates(manifest_path: Path = Path("data/manifest.csv")) -> str:
+    """Gazette dates with a failed retrieval, separated by commas. "unknown" without a manifest.
+
+    An issue may exist for these dates. They are not confirmed as absent."""
+    if not Path(manifest_path).exists():
+        return "unknown"
+    m = pd.read_csv(manifest_path, dtype=str, keep_default_na=False)
+    return ", ".join(sorted(set(m.loc[m["status"] == "error", "gazette_date"])))
+
+
 # ── Hashing ────────────────────────────────────────────────────────────────────
 
 def _sha256_file(path: Path, chunk_size: int = 1 << 20) -> str:
@@ -174,6 +184,8 @@ def write_release(df: pd.DataFrame, stage: str, out_dir: Path = RELEASE_DIR) -> 
         str(pd.to_datetime(df["gazette_date"]).min().date())
         if "gazette_date" in df.columns and len(df) else ""
     )
+
+    meta["unresolved_gazette_dates"] = unresolved_dates()
 
     # pandas.DataFrame.to_parquet cannot set file-level key-value metadata, so
     # convert via pyarrow and merge our aps_gazette:* keys into the schema

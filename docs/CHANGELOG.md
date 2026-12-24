@@ -39,6 +39,8 @@ Counts compare the offline candidate with the 30 October 2026 build of 1.10.0 (9
 - **Unchanged:** rows, order, `vacancy_no`, `first_gazetted_date`, column names and types.
 - **Pipeline:** a build fails if a contact detail is left (validation check 11). Regression
   tests are in `tests/`.
+- **Added:** `unresolved_gazette_dates` in the metadata. It lists dates whose retrieval failed, so an
+  issue may exist for them.
 
 ## 1.10.0 — 2026-08-27
 

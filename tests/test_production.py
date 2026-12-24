@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "pipeline"))
 import notify
 import r2_sync
+import release_io
 import requests
 
 
@@ -177,11 +178,30 @@ class Download(Case):
         self.assertFalse([n for n in again.heads if "Daily" in n], "a held type was requested again")
 
     def test_403_means_absent_only_if_the_host_serves_files(self):
-        self.assertEqual(self.run_on(Host(absent_code=403), ["2026-11-09"]), 1)
+        self.assertEqual(self.run_on(Host(absent_code=403), ["2026-11-09"]), 0)
         self.assertEqual(self.rows()[("2026-11-09", "none")], "error")
+        again = Host(absent_code=403)
+        self.run_on(again, ["2026-11-09"])
+        self.assertTrue(again.heads, "a 403 date was not tried again")
         found = download._candidates(date(2026, 11, 10))[0][1]
         self.run_on(Host(files=[found], absent_code=403), ["2026-11-09", "2026-11-10"])
         self.assertEqual(self.rows()[("2026-11-09", "none")], "not_found")
+
+    def test_only_403_stops_the_run_if_a_weekly_issue_was_due(self):
+        self.assertEqual(self.run_on(Host(absent_code=403), ["2026-12-23", "2026-12-24"]), 0)
+        self.assertEqual(self.run_on(Host(absent_code=403), ["2026-11-12"]), 1)
+        check = load("10_check_release.py")
+        for n in range(800):
+            d = date(2026, 1, 1) + timedelta(days=n)
+            self.assertEqual(download.weekly_issue_due(d), d.weekday() == 3 and not check.is_christmas(d))
+
+    def test_metadata_lists_unresolved_dates(self):
+        self.run_on(Host(absent_code=403), ["2026-12-23", "2026-12-24"])
+        self.run_on(Host(), ["2026-12-25"])      # answered as absent
+        out = Path("data/release_test")
+        release_io.write_release(pd.DataFrame({"gazette_date": ["2026-12-22"]}), "test", out)
+        meta = json.loads((out / "aps_gazette_vacancies.meta.json").read_text())
+        self.assertEqual(meta["unresolved_gazette_dates"], "2026-12-23, 2026-12-24")
 
     def test_incomplete_or_wrong_body_is_not_a_document(self):
         name = download._candidates(date(2026, 11, 9))[0][1]

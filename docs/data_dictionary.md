@@ -36,6 +36,7 @@ across builds.
 | `pipeline_stage` | Which pipeline step last wrote the file (`06_build_release`, `07_clean_text`, or `08_classify_job_family`). |
 | `row_count` | Number of rows in the file. |
 | `corpus_max_gazette_date` | Latest `gazette_date` present in the release — the coverage end date. |
+| `unresolved_gazette_dates` | Gazette dates whose retrieval failed, separated by commas. An issue may exist for them. They are not confirmed absences. |
 | `corpus_min_gazette_date` | Earliest `gazette_date` present in the release — the coverage start date. |
 
 **`dataset_version` policy** (semantic-ish versioning of the *dataset contract*, not the code):

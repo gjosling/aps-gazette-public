@@ -26,6 +26,7 @@ same values, and the size and SHA-256 of each file.
 | `build_timestamp_utc` | Order of builds. Weekly builds keep the same `dataset_version` |
 | `git_sha` | Code that made the build |
 | `corpus_min_gazette_date`, `corpus_max_gazette_date`, `row_count` | Coverage. The minimum is from 1.11.0 |
+| `unresolved_gazette_dates` | Dates with a failed retrieval, separated by commas. An issue may exist. Empty if there are none. From 1.11.0 |
 | `redaction_method_version`, `boilerplate_method_version`, `job_family_prompt_version` | Methods |
 | `pipeline_stage` | `08_classify_job_family` for a complete build. Do not import any other |
 

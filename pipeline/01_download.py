@@ -141,6 +141,11 @@ def _save_manifest(entries: dict) -> None:
         writer.writeheader()
         writer.writerows(rows)
 
+def weekly_issue_due(d: date) -> bool:
+    """A Thursday outside 21 December to 10 January, as in 10_check_release.py."""
+    return d.weekday() == 3 and not ((d.month, d.day) >= (12, 21) or (d.month, d.day) <= (1, 10))
+
+
 def _head(url: str, session: requests.Session, timeout: int = 15) -> str:
     """Probe one URL. Returns found, absent, denied or failed.
 
@@ -338,9 +343,16 @@ def run_download(
             print(f"::warning::acquisition unresolved: {day} {gazette_type}")
     nothing_worked = n_dates and not n_downloaded and not n_skipped and (
         len({day for day, _ in errors}) >= n_dates)
-    if nothing_worked:
+    # A run that tries only days without an issue gets only 403 answers, for example a second
+    # run on the same day, or a run at Christmas. Those dates stay errors and are tried again,
+    # but they do not stop the run. The run stops if a request failed in another way, or if a
+    # weekly issue was due. No date is recorded as absent here.
+    weekly_due = any(weekly_issue_due(date.fromisoformat(day)) for day, _ in errors)
+    if nothing_worked and (weekly_due or any(kind != "none" for _, kind in errors)):
         print("No date could be resolved: the source did not answer as expected.", file=sys.stderr)
         return 1
+    if nothing_worked:
+        print("::warning::the source answered 403 for every date tried. No weekly issue was due.")
     return 0
 
 
