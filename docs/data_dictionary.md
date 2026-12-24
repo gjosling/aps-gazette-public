@@ -26,14 +26,17 @@ across builds.
 | Field | Meaning |
 |-------|---------|
 | `dataset_version` | Semantic version of the dataset contract (see below). |
+| `schema_version` | Version of the column layout alone: names, order and types. |
 | `build_timestamp_utc` | UTC ISO-8601 timestamp when this build wrote the file. |
 | `git_sha` | Pipeline commit that produced the build (`+dirty` if the tree had uncommitted changes; `unknown` if git was unavailable). |
 | `poppler_version` | Version string of the `pdftotext` (poppler) binary used to parse PDFs. |
+| `redaction_method_version` | Version of the contact-detail redaction in `redaction.py`. Absent before 1.11.0. |
 | `boilerplate_method_version` | Version of the boilerplate-stripping method in `07_clean_text.py`. |
 | `job_family_prompt_version` | Version of the job-family classification prompt in `08_classify_job_family.py`. |
 | `pipeline_stage` | Which pipeline step last wrote the file (`06_build_release`, `07_clean_text`, or `08_classify_job_family`). |
 | `row_count` | Number of rows in the file. |
 | `corpus_max_gazette_date` | Latest `gazette_date` present in the release — the coverage end date. |
+| `corpus_min_gazette_date` | Earliest `gazette_date` present in the release — the coverage start date. |
 
 **`dataset_version` policy** (semantic-ish versioning of the *dataset contract*, not the code):
 
@@ -179,9 +182,9 @@ The convention is enforced at build time by the division-mismatch check (`pipeli
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `description` | string | Full job description text as extracted from the PDF, with PII redacted. Email addresses are replaced with `[email redacted]`, Australian phone numbers with `[phone redacted]`, and contact officer names with `[name redacted]`. Name redaction applies to title-case names (2–4 words, each capitalised) appearing directly after "Please contact", "Contact Officer:", or "For Enquiries:"; names not in title case are not caught. Includes duties, selection criteria, and any additional notes. |
+| `description` | string | Full job description text as extracted from the PDF, with contact details redacted (see [Contact-detail redaction](#contact-detail-redaction)). Includes duties, selection criteria, and any additional notes. |
 | `description_clean` | string | Boilerplate-stripped and PII-redacted version of `description`. Agency-standard sentences (mission statements, RecruitAbility text, citizenship requirements, standard screening language) are removed; a fixed set of substantive markers (multi-position, pool/register, intake-structure and eligibility statements — see the method note's protected-phrase guard) are never stripped even when they are also frequency-flagged template text. Outside that guarded set, the stripping is still frequency-based and can remove substantive template sentences an agency standardises across its ads. A genuine standalone section header ("About the X Division", with no sentence fused to it) is always dropped. Analyses keying on standardised phrasing should use raw `description`. PII redaction follows the same rules as `description`. Null where `description` is null or where the entire description consisted of boilerplate. See Notes below. |
-| `duties_text` | string | Job responsibilities section extracted from `description`, bounded by the `Duties`/`The Role` section marker and the `Eligibility` marker. Section labels are stripped. Email addresses, phone numbers, and title-case contact officer names are redacted (see `description` for redaction caveats). Null where no duties-type marker is present. Where `Eligibility` is absent, text runs to the end of `description`. |
+| `duties_text` | string | Job responsibilities section extracted from `description`, bounded by the `Duties`/`The Role` section marker and the `Eligibility` marker. Section labels are stripped. Contact details are redacted as in `description`. Null where no duties-type marker is present. Where `Eligibility` is absent, text runs to the end of `description`. |
 
 **`description_clean` method:** Produced by `pipeline/07_clean_text.py` using a frequency-based method with two passes; a sentence removed by either pass is stripped unless it matches the protected-phrase guard below.
 
@@ -343,6 +346,36 @@ When a new agency is created (typically after a machinery-of-government change) 
 
 The 2020 Hearing Australia row (a Commonwealth company, previously null) is now mapped to a canonical agency. One known unresolvable row remains: a March 2020 notice printed with agency and division both `"Various"` (an "APS HR Graduate Program" ad naming no specific entity).
 
+### Contact-detail redaction
+
+The Position Contact section of a notice is never extracted. Some notices also print
+contact details in the body or, after an extraction fault, in another field. From 1.11.0
+`pipeline/redaction.py` (method `2026-12-v2`) covers every text column:
+
+- Email addresses become `[email redacted]`, telephone numbers `[phone redacted]`, and
+  names of contact officers `[name redacted]`.
+- In a structured field, a value that is only a contact detail becomes null.
+- A contact officer name is two or more capitalised words, none of them in
+  `pipeline/redaction_nonname_words.txt`, that directly follow a contact phrase or are
+  directly joined to a redacted number or address. Team names stay.
+
+Known limits: a first name alone, a surname that is also a listed ordinary word (for
+example "Citizen"), and a name with no contact phrase or contact detail beside it are not
+removed. A place name of two words beside a number can be removed by mistake.
+
+Releases up to 1.10.0 used a narrower method. It missed most names in the form "contact
+<name> on <number>", some number formats, and all structured fields. A release build now
+fails if `validation.py` check 11 finds a contact detail.
+
+### Printed, normalised and inferred columns
+
+| Kind | Columns |
+|------|---------|
+| Printed in the notice, contact details redacted | `vacancy_no`, `agency`, `division`, `branch`, `job_title`, `job_type`, `location`, `salary`, `classification`, `position_number`, `closing_date_raw`, `office_arrangement`, `office_arrangement_details`, `agency_website`, `description` |
+| Source issue | `gazette_id`, `gazette_date`, `gazette_type`, `gazette_pdf_url`, `gazette_pdf_sha256` |
+| Derived by a fixed rule | `first_gazetted_date`, `agency_canonical`, `agency_group`, `ps_act_employer`, `is_affirmative_measure`, `posting_group_id`, `posting_kind`, `location_normalised`, `salary_min`, `salary_max`, `classification_code`, `closing_date`, `description_clean`, `duties_text` |
+| Inferred by a language model | `job_family`, `job_family_confidence`, `job_family_secondary` |
+
 ### Garbled parse (VN-0752313)
 
 The raw `agency` field for VN-0752313 (gazette_date 2024-12-12) contains the full job description concatenated into it due to a garbled parse from a non-standard notice layout in the source PDF. `agency_canonical` resolved indirectly to `National Disability Insurance Agency` because the garbled text begins with the `Social Services` portfolio string, triggering division-field resolution. The agency attribution is likely correct, but the `agency`, `division`, and `description` fields for this row are unreliable. Cannot be fully recovered from the parquet without re-parsing the source PDF.
@@ -396,6 +429,13 @@ The APSC reposts weekly vacancy notices in daily gazettes. `06_build_release.py`
 
 Daily-only notices (456 rows as of July 2026) were spot-checked against subsequent weekly gazettes to confirm they are genuine daily-only publications, not weekly-parse misses: 5/5 sampled notices were absent from the following two weeklies (verified 2026-07-06).
 
+#### Effect on comparisons between releases
+
+A daily-only notice is replaced by its weekly row in a later release. The printed fields
+can then differ, because the two layouts parse differently. All 109 such changes between
+the July and 30 October 2026 releases have this cause. They are not evidence that an
+agency amended its notice. The dataset holds one representation of each notice and no history.
+
 #### Effect on dates
 
 Dropping the daily row discards the day the vacancy was first advertised. A role
@@ -432,7 +472,7 @@ Additional rows are nulled by post-processing guards in `03_normalise.py`:
 | 2 | `salary_min > 500,000` | `salary_min = NA` |
 | 3 | `salary_min > salary_max` (after guards 1–2) | `salary_max = NA` |
 | 4 | `salary_min < 1,000 & salary_max > 30,000` | `salary_min = NA` |
-| 5 | salary string matches `^\$[1-9]\s*[-–]` | `salary_min = NA` |
+| 5 | first figure below $10 (`$1 - $100`, `$0 - $110,000`) | that figure is a placeholder: `salary_min = NA`, and `salary_max = NA` if it is below 1,000 |
 
 **Guards 1 & 2: inflated salary (PDF rendering artifact):** Some PDFs produce salary values approximately 10× the true figure (e.g. `$58,542 - $6,411,616` where the max should be ~$64,116). The exact mechanism is unclear. The true value cannot be recovered from the parquet alone, but the raw `salary` string is preserved for reference.
 
@@ -440,9 +480,11 @@ Additional rows are nulled by post-processing guards in `03_normalise.py`:
 
 **Guard 4: mixed hourly/annual format:** Some notices quote an hourly rate for salary_min alongside an annual figure for salary_max (e.g. `$90 - $101,031` for a DFAT role). This is a source data formatting inconsistency. `salary_min` is nulled; `salary_max` (annual) is preserved.
 
-**Guard 5: single-digit dollar start:** Salary strings like `$1 - $100` cause the regex to skip `$1` (only one digit) and pick up `$100` as `salary_min`. `salary_min` is nulled for these rows.
+**Guard 5: placeholder start:** Strings like `$1 - $100` or `$0 - $110,000` start with a placeholder, not a rate.
 
-**Hourly and daily rates:** A small number of roles (including some AFP, gallery, and sports commission positions) quote only an hourly or daily rate rather than an annual salary. These produce `salary_min` and `salary_max` values in the tens to low hundreds. Guard 4 does not apply because both values are below 30,000. These are not parse errors; inspect the raw `salary` string to confirm.
+**Decimals and open ranges (fixed in 1.11.0):** Earlier releases lost `salary_max` where the salary had decimals (`$95000.50 - $110000.75`), and put the figure of `- $110,000` in `salary_min`.
+
+**Hourly and daily rates:** `salary_min` and `salary_max` have no unit. 42 of 90,385 rows (December 2026) hold a rate below $1,000 and are not annual. To filter on annual salaries, require `salary_min >= 30000`. Another 25 rows have a `salary_min` between $1,000 and $30,000, some from a truncated figure or a part-time amount. The raw `salary` string is always the authority.
 
 ### closing_date before gazette_date
 

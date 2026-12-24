@@ -68,9 +68,9 @@ corpus takes ~2s. Ship as its own MINOR release.
 **Phase 2 — pages. Requires a full re-parse**, which is cheap: `02_parse.py batch --full`
 is ~3.4 minutes for the whole corpus.
 
-> **`--full` requires `r2_sync.py pull-pdfs` first.** `--full` clears `parse_log.csv` and
+> **`--full` requires `r2_sync.py reconcile --all` first.** `--full` clears `parse_log.csv` and
 > reparses *only what is in `data/pdfs/`*. Any PDF absent locally is silently dropped
-> from the dataset. Make `pull-pdfs` a mandatory first step and diff row counts before
+> from the dataset. Make `reconcile --all` a mandatory first step and diff row counts before
 > and after.
 
 ## 5. Schema and contract

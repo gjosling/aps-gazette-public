@@ -13,6 +13,33 @@ dataset-version bump.
 - **2026-07-06** — Build-time validation suite added; releases can no longer
   publish with failing checks.
 
+## 1.11.0
+
+The publication date is the first `build_timestamp_utc` with this version.
+
+Counts compare the offline candidate with the 30 October 2026 build of 1.10.0 (90,385 rows).
+
+- **Fixed (privacy):** contact details that the earlier redaction missed. 5,623 more names of
+  contact officers, 76 telephone numbers and 23 email addresses are replaced in
+  `description`, and the same details in `description_clean` and `duties_text`. The name rule
+  failed on "contact <name> on <number>", because it took the word after the name as part of
+  it. Every text column is now covered: `agency`, `division` and `position_number` change in
+  one row each, `agency_website` in seven. **The three earlier releases
+  that were checked (1 July, 17 July and 30 October) have these details. Treat every earlier
+  release and snapshot as affected.** See *Contact-detail redaction* in the data dictionary.
+- **Fixed (parser):** 100 notices regain description text. 27 had no description, because the
+  printed label "Job Description" was split across lines. In seven of these the whole notice was in
+  `agency_website`. The others lost everything before a link in the body.
+  `duties_text`, `description_clean` and `posting_kind` (4 rows) follow. `job_family` is unchanged.
+- **Fixed (salary):** 412 rows. 375 regain a missing `salary_max`, nearly all with decimal
+  amounts. 35 printed as "- $X" or with a placeholder start such as "$0 - $X" lose a false
+  `salary_min` and gain `salary_max`. 2 lose only a placeholder `salary_min`.
+- **Added (metadata only):** `schema_version`, `redaction_method_version` and
+  `corpus_min_gazette_date`, in the parquet and `.meta.json`. No column is added or removed.
+- **Unchanged:** rows, order, `vacancy_no`, `first_gazetted_date`, column names and types.
+- **Pipeline:** a build fails if a contact detail is left (validation check 11). Regression
+  tests are in `tests/`.
+
 ## 1.10.0 — 2026-08-27
 
 - **Added:** `gazette_pdf_url` and `gazette_pdf_sha256` — the source gazette PDF each

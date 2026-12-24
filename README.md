@@ -37,11 +37,12 @@ Scripts are numbered in execution order:
 | `04_build_crosswalk.py` | Define agency name normalisations (MoG changes, renames, merges); emit `agency_lineage.csv` |
 | `05_apply_crosswalk.py` | Apply the crosswalk with date-aware resolution |
 | `06_build_release.py` | Deduplicate (drop daily rows where a weekly version exists), run release validation (`pipeline/validation.py`, with bounds in the committed `data/expectations.json`) that **fails the build and blocks publication** on any failing check, rename columns, convert gazette_date to date, derive `first_gazetted_date` (earliest issue per `vacancy_no`, computed before dedup so the pre-dedup date survives), derive `is_affirmative_measure` and `posting_group_id`, derive `posting_kind`, write the release parquet |
-| `07_clean_text.py` | Detect and strip boilerplate from `description`, producing `description_clean` — a per-agency frequency pass plus a global corpus-wide pass that removes gazette-wide template text (RecruitAbility, the May-2025 eligibility passage) even from small agencies; redact email addresses, phone numbers, and contact officer names from description fields; write the boilerplate audit trail as both `data/diagnostics/boilerplate_sentences.csv` (stable name) and a dated archive `data/diagnostics/boilerplate_sentences-<version>-<date>.csv` (kept locally; regenerable by re-running 07) |
-| `08_classify_job_family.py` | Classify each vacancy into one of 16 APSC 2025 Job Families using Claude (`claude-sonnet-4-6`) via the Anthropic Batch API. Only processes rows not already in `data/job_family_classifications.parquet`. |
+| `07_clean_text.py` | Detect and strip boilerplate from `description`, producing `description_clean` — a per-agency frequency pass plus a global corpus-wide pass that removes gazette-wide template text (RecruitAbility, the May-2025 eligibility passage) even from small agencies; redact email addresses, phone numbers, and contact officer names from every text column (`redaction.py`); write the boilerplate audit trail as both `data/diagnostics/boilerplate_sentences.csv` (stable name) and a dated archive `data/diagnostics/boilerplate_sentences-<version>-<date>.csv` (kept locally; regenerable by re-running 07) |
+| `08_classify_job_family.py` | Classify each vacancy into one of 16 APSC 2025 Job Families using Claude (`claude-sonnet-4-6`). Uses the Batch API from 1,000 rows. Only processes rows with no stored result or a materially changed input, and records each batch so that an interrupted run is not paid for twice. |
 | `09_check_coverage.py` | Check the release parquet for null `agency_canonical` values (crosswalk gaps); emit GitHub Actions warning annotations and a job summary. Does not modify data. |
+| `10_check_release.py` | Compare the build with the current public release and with the acquisition state: metadata, identifiers, lost notices, a weekly issue for each Thursday, changed values, missing descriptions or job families, contact details. A failure withholds the release. |
 
-Each script reads from and writes to `data/`. To run the full pipeline locally:
+The published dataset comes only from the GitHub Actions workflow (see [CI](#ci)). Each script reads from and writes to `data/`. To reproduce the pipeline from nothing, for your own use:
 
 ```bash
 uv sync
@@ -67,10 +68,11 @@ The release parquet is written to `data/release/`. Step 08 requires an `ANTHROPI
 ## Repository structure
 
 ```
-pipeline/    Pipeline scripts (01–09) and r2_sync.py
+pipeline/    Pipeline scripts (01–10), r2_sync.py (production state) and notify.py
 data/        Agency crosswalk and job family overrides (committed); intermediate
              and release parquet files are generated locally and excluded from git
-docs/        Data dictionary
+docs/        Data dictionary, changelog, release contract
+tests/       Regression tests (python -m unittest discover -s tests)
 prompts/     LLM prompts used by the pipeline
 ```
 
@@ -163,45 +165,27 @@ Most APS agencies will match cleanly on `agency_canonical`. Unmatched rows are e
 
 ## CI
 
-GitHub Actions runs the pipeline weekly (Fridays) and can be triggered manually via `workflow_dispatch`.
+The workflow `.github/workflows/update_dataset.yml` is the only process that acquires gazettes, builds releases and publishes them. Private R2 holds its state: manifest, parse log, hash ledger, raw parquet, job family classifications, batch record and PDF archive.
 
-A validation step after parsing reconciles the parse log against the raw parquet; release checks in step 06 block publication on failure.
+| Mode | What it does |
+|------|--------------|
+| `weekly` | All steps. Publishes without an approval if every check passes. The Friday schedule uses it |
+| `candidate` | All steps up to the check, then stores the build in private R2. Publishes nothing |
+| `publish-candidate` | Checks a stored candidate again and publishes that file |
 
-R2 is used as the persistent state store across runs. At the start of each run, `r2_sync.py pull` restores the manifest, parse log, source-PDF hash ledger, accumulated raw parquet, and job family classifications from R2 so the pipeline only processes new gazettes and new vacancies. After downloading, `r2_sync.py push-pdfs` archives any new PDFs to the private R2 bucket under `pdfs/` (already-archived PDFs are skipped) and records each PDF's SHA-256 in `data/pdf_hashes.csv`, the ledger that populates the `gazette_pdf_sha256` release column. At the end, `r2_sync.py push` persists the updated state files (including classifications) and publishes the release parquet, CSV, metadata sidecar, and changelog. Uploads are compared by SHA-256: each object's local hash is checked against a `sha256` metadata value on the remote object, and a file whose hash already matches is skipped (R2/S3 ETags are not content hashes for multipart uploads, so they are not used). Each push also writes a dated snapshot of the published release under `snapshots/` (kept indefinitely; the sync never deletes). PDFs are otherwise transient and are discarded when the runner exits.
+- **Scheduling gate:** a scheduled run does nothing unless the repository variable `GAZETTE_SCHEDULE` is `on`.
+- **One writer:** the workflow allows one run at a time and takes a lock in R2. State is saved only if no other writer changed it and nothing in it is lost. `r2_sync.py` refuses to write from any other computer.
+- **Resuming:** PDFs, the manifest, parsed rows and paid classifications are saved as each part ends. Before it requests anything, a run compares the manifest with the archive, so a PDF in R2 is not requested again. A failed retrieval is tried again on every run. Only a date that the source answered as absent is skipped.
+- **Withheld releases:** if a build step, `validation.py` or `10_check_release.py` fails, the last public release stays and the next run continues.
+- **Messages:** `notify.py` names the part that failed (acquisition, processing, candidate generation or publication) in the job summary, and in Slack if the optional secret `SLACK_WEBHOOK_URL` is set.
+
+`r2_sync.py status` shows the lock, state, candidates and public release from any computer. Dated copies of the state and of each published release are kept under `snapshots/`. The sync never deletes.
 
 CI requires eight repository secrets: `R2_ACCOUNT_ID` (shared), `R2_PRIVATE_ACCESS_KEY_ID`, `R2_PRIVATE_SECRET_ACCESS_KEY`, `R2_PRIVATE_BUCKET` (pipeline state, PDF archive, and job family classifications), `R2_PUBLIC_ACCESS_KEY_ID`, `R2_PUBLIC_SECRET_ACCESS_KEY`, `R2_PUBLIC_BUCKET` (release files), and `ANTHROPIC_API_KEY` (job family classification via Claude).
 
 ## Full reparse
 
-If the parser changes in a way that affects existing records, rebuild the dataset from the archived PDFs:
-
-```bash
-# Restore pipeline state (manifest, parse log, raw parquet) from R2
-uv run python pipeline/r2_sync.py pull
-
-# Restore all archived PDFs from the private R2 bucket. Required: --full reparses
-# only what is in data/pdfs/, silently dropping any PDF absent locally.
-uv run python pipeline/r2_sync.py pull-pdfs
-
-# Rehash the restored archive into the ledger; --all detects a reissued PDF.
-uv run python pipeline/r2_sync.py hash-pdfs --all
-
-# Reparse everything, ignoring the parse log
-uv run python pipeline/02_parse.py batch --full
-
-# Continue with normalise, crosswalk, release as normal
-uv run python pipeline/03_normalise.py
-uv run python pipeline/05_apply_crosswalk.py
-uv run python pipeline/06_build_release.py
-uv run python pipeline/07_clean_text.py
-
-# Re-join existing job family classifications into the release parquet.
-# Classifications are restored from R2 at the start; this is a no-op for
-# already-classified rows. Only vacancies newly surfaced by the reparse need API calls.
-uv run python pipeline/08_classify_job_family.py
-```
-
-After verifying the output, push updated state files to R2 with `r2_sync.py push`.
+A parser change reaches existing rows only through a full reparse. Start the workflow with mode `candidate` and `full_reparse` on. It restores the whole archive from R2, checks each file against the hash ledger, and stops if a PDF is absent or gives fewer notices than before. Stored job family classifications are kept. Do not run it on a local computer for publication: a build from stale local files caused the withdrawn 1.8.0.
 
 ## Interpreting longitudinal trends
 
@@ -219,7 +203,7 @@ A machine-readable lineage table (`agency_lineage.csv`, published beside the rel
 
 - Christmas skeleton gazettes (PS51/52 in late December) contain 0–3 notices. They parse correctly but produce near-empty output. This is the source data, not a bug.
 - Salary normalisation applies guard rules to handle known data quality issues (inflated values, inverted min/max, hourly/annual mismatches). See the data dictionary.
-- Some agencies put informal contact details inside the job description body text rather than in the structured "Position Contact" field. Where this occurs, email addresses, phone numbers, and contact officer names in the description body are redacted (see the data dictionary). The structured contact fields are excluded from the dataset per the gazette's CC BY 4.0 licence terms.
+- Some agencies put informal contact details inside the job description body text rather than in the structured "Position Contact" field. Email addresses, phone numbers, and contact officer names are redacted in every text column (see the data dictionary). The structured contact fields are excluded from the dataset per the gazette's CC BY 4.0 licence terms.
 
 ## Source data
 
