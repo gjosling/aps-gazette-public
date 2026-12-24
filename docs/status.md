@@ -73,8 +73,8 @@ Results on held material and on read-only R2 data, 2026-12-24:
 
 ## Recovery runs so far, 2026-12-24
 
-The recovery is at step 6 of the sequence below: a corrected candidate must replace `51537829248-1` (next
-section). Nothing is published. `GAZETTE_SCHEDULE` is absent.
+The recovery is at step 7 of the sequence below. The corrected candidate is `51548453632-1` (next section). It
+is reviewed and waits for the maintainer's approval. Nothing is published. `GAZETTE_SCHEDULE` is absent.
 
 - **Run 51523922808** (`full_reparse`): 51 PDFs, 27.1 MB, all seven missing weekly issues. All 2,081 PDFs
   were parsed again (179,458 rows). State is saved. It stopped at validation: `VN-0774458` has an agency
@@ -111,12 +111,25 @@ it unchanged in private R2 as provenance. **Do not publish it.** The replacement
 - **Full rebuild on scratch copies of the R2 state:** 91,576 notices. Only `description`, `description_clean`
   and `duties_text` differ from the first candidate. No notice needs a paid classification.
 
-The mode `rebuild-candidate` makes the new candidate from the saved state:
+- **Limits of the independent check:** it was tuned with this same dataset, by the same author as the
+  redaction. No finding is therefore strong evidence, not proof, and a new form of contact detail in a later
+  issue can pass. It does not see numbers of fewer than eight digits, or a name without a redacted detail
+  beside it. It can also report a number that is no contact. That withholds a release until a person looks.
+
+**Corrected candidate `51548453632-1`** (run 51548453632, 2026-12-24, commit `e9770b9`, version 1.11.0):
+
+- Parquet SHA-256 `071f67cf6f03e3ae414848fe04197942a4e83342e8a861f1d7e5dcd7db6936e4`.
+- 91,576 notices to 17 December, 1,191 new, none lost. Unresolved: 23 and 24 December. All checks passed.
+- Only the three text columns differ from the first candidate, in 205 notices. The first candidate and the saved
+  state in R2 are unchanged. No request to the APSC host, no PDF parsed, no paid classification.
+
+The mode `rebuild-candidate` made it from the saved state:
 
     gh workflow run update_dataset.yml --ref main -f mode=rebuild-candidate
 
 It sends no request to an agency, parses no PDF, gets no Anthropic key and stops if a notice needs a
 paid classification. It writes only the lock and the new candidate to private R2.
+A `publish-candidate` run checks the stored file again, so check 12 would withhold the first candidate.
 
 Do not use `full_reparse` again for the recovery: the parsed state is complete.
 

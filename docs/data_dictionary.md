@@ -376,7 +376,8 @@ redaction, so it shows that the redaction ran, not that it is complete. Check 12
 allows it, and decides from the words around it. It also looks for a two-word name beside a
 redacted detail, with the vocabulary of the release instead of a word list. Neither check finds
 numbers of fewer than eight digits, such as extensions, or a name without a redacted detail
-beside it. Codes to join a meeting are kept, because they identify no person.
+beside it. Codes to join a meeting are kept, because they identify no person. Check 12 was tuned
+with this same dataset, so a clean result is strong evidence and not proof.
 
 ### Printed, normalised and inferred columns
 

@@ -21,7 +21,8 @@ Both return kinds and vacancy numbers only, never the text.
 
 Limits: a number of fewer than eight digits, such as an extension, is not reported. Codes
 to join an online meeting are not reported: they are labelled and identify no person.
-A name with no redacted detail beside it cannot be found here.
+A name with no redacted detail beside it cannot be found here. The rules were tuned with the
+releases of 2020 to 2026, so a clean result is strong evidence for them and weaker for later issues.
 """
 
 import re
