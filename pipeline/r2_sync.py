@@ -44,7 +44,9 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -583,7 +585,10 @@ def hash_pdfs(all_files: bool = False, dry_run: bool = False) -> None:
 #                       while the max correctly stood at 88,495.
 #   Corpus watermark    max gazette date across the pdfs/ archive. push never
 #                       writes pdfs/, and push-pdfs only ever adds, so it rises
-#                       monotonically.
+#                       monotonically. An issue can have no notice (daily issues
+#                       around Christmas). So for each PDF dated after the last notice
+#                       of the release, the guard reads the PDF itself and looks for a
+#                       vacancy number. It does not take the parser's word for it.
 #
 # They fail differently and are both worth having: a build that gains rows in one
 # period while silently losing another can clear the snapshot watermark, and the
@@ -631,17 +636,41 @@ def _snapshot_watermark(s3, bucket: str, window: int = SNAPSHOT_WINDOW) -> tuple
     return max(r for _, r in entries), entries
 
 
-def _corpus_watermark(s3, bucket: str) -> str | None:
-    """Return the max gazette date (YYYY-MM-DD) across the pdfs/ archive."""
-    best = None
+def _archive_dates(s3, bucket: str) -> list:
+    """Return [(YYYY-MM-DD, key), ...] for the pdfs/ archive, oldest first."""
+    found = []
     for key in _list_keys(s3, bucket, "pdfs/"):
         m = _PDF_DATE_RE.search(key)
-        if not m:
-            continue
-        date = f"{m.group(3)}-{_MONTHS[m.group(2)]:02d}-{m.group(1)}"
-        if best is None or date > best:
-            best = date
-    return best
+        if m:
+            found.append((f"{m.group(3)}-{_MONTHS[m.group(2)]:02d}-{m.group(1)}", key))
+    return sorted(found)
+
+
+def _corpus_watermark(s3, bucket: str) -> str | None:
+    """Return the max gazette date (YYYY-MM-DD) across the pdfs/ archive."""
+    dates = _archive_dates(s3, bucket)
+    return dates[-1][0] if dates else None
+
+
+def _pdf_text(body: bytes) -> str:
+    with tempfile.NamedTemporaryFile(suffix=".pdf") as f:
+        f.write(body)
+        f.flush()
+        return subprocess.run(["pdftotext", f.name, "-"], capture_output=True, text=True,
+                              check=True, timeout=120).stdout
+
+
+def _notices_in_pdf(s3, bucket: str, key: str) -> int | None:
+    """Count the vacancy numbers in an archived PDF. None if its text cannot be read."""
+    try:
+        text = _pdf_text(_read(s3, bucket, key)[0])
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return None
+    if "Public Service Gazette" not in text:      # every issue has it, also one without a notice
+        return None
+    # A promotion notice names the earlier advertisement: "Advertised", then its number.
+    text = re.sub(r"\bAdvertised\s+VN-\s*\d+", "", text)
+    return len(set(re.findall(r"VN-\s*\d+", text)))
 
 
 def check_publish_guard(s3_pub, bkt_pub, s3_priv, bkt_priv) -> list:
@@ -676,7 +705,8 @@ def check_publish_guard(s3_pub, bkt_pub, s3_priv, bkt_priv) -> list:
                 f"{mark - cand_rows:,} rows"
             )
 
-    corpus = _corpus_watermark(s3_priv, bkt_priv)
+    archive = _archive_dates(s3_priv, bkt_priv)
+    corpus = archive[-1][0] if archive else None
     if corpus is None:
         print("     pdfs/: empty — corpus check skipped")
     elif cand_date is None:
@@ -684,11 +714,19 @@ def check_publish_guard(s3_pub, bkt_pub, s3_priv, bkt_priv) -> list:
               "(rebuild to populate it)")
     else:
         print(f"     archived gazettes to: {corpus}   candidate corpus to: {cand_date}")
-        if cand_date < corpus:
-            failures.append(
-                f"corpus ends {cand_date} but the PDF archive holds gazettes to "
-                f"{corpus} — the build is missing parsed issues"
-            )
+        for issued, key in archive:
+            if issued <= cand_date:
+                continue
+            n = _notices_in_pdf(s3_priv, bkt_priv, key)
+            print(f"       issue of {issued}, after the last notice: "
+                  f"{'not readable' if n is None else f'{n} vacancy numbers'}")
+            if n is None:
+                failures.append(f"corpus ends {cand_date} and the archived issue of {issued} cannot be read")
+            elif n:
+                failures.append(
+                    f"corpus ends {cand_date} but the archived issue of {issued} has "
+                    f"{n} vacancy numbers — the build is missing parsed issues"
+                )
 
     print("     VERDICT: " + ("clear" if not failures else "BLOCKED"))
     for f in failures:

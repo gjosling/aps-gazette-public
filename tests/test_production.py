@@ -578,6 +578,37 @@ class Release(Case):
         r2_sync.publish()
         self.assertIn("gazette/aps_gazette_vacancies.parquet", self.public.objects)
 
+    def test_later_issues_are_read_before_publication(self):
+        """The release ends on 2026-11-12. Only later issues without a notice may be in the archive."""
+        r2_sync.lock()
+        self.write_release()
+        head = "Australian Public Service Gazette\n"
+        self.patch(r2_sync, "_pdf_text", lambda body: body.decode())
+        last, later, latest = (f"pdfs/PS46 Daily Gazette - {d} November 2026.pdf" for d in ("12", "13", "16"))
+        self.private.objects[last] = b"not read: the release has this date"
+        for label, first, second in (
+            ("notice in the latest", head, head + "Vacancy VN-0000001"),
+            ("notice in an earlier one", head + "Vacancy VN-0000001", head),
+            ("no text", head, ""),
+            ("not an issue", head, "Some other text"),
+        ):
+            with self.subTest(label):
+                self.private.objects.update({later: first.encode(), latest: second.encode()})
+                self.refused(r2_sync.publish)
+                self.assertEqual(self.public.objects, {})
+        promotion = head + "Promotion Notice\nAdvertised\n\nVN-0000001 : PS1 Daily Gazette"
+        self.private.objects.update({later: head.encode(), latest: promotion.encode()})
+        self.public.objects["snapshots/aps_gazette_vacancies-20261105.meta.json"] = b'{"row_count": "6"}'
+        self.refused(r2_sync.publish)              # the row count check still applies
+        self.public.objects["snapshots/aps_gazette_vacancies-20261105.meta.json"] = b'{"row_count": "5"}'
+        r2_sync.publish()
+        self.assertIn("gazette/aps_gazette_vacancies.parquet", self.public.objects)
+
+    def test_damaged_pdf_is_not_an_issue_without_notices(self):
+        self.private.objects["pdfs/x"] = b"%PDF-1.4 damaged"
+        self.assertIsNone(r2_sync._notices_in_pdf(self.private, "private", "pdfs/x"))
+        self.assertIsNone(r2_sync._notices_in_pdf(self.private, "private", "pdfs/absent"))
+
     def test_stored_candidate_is_what_gets_published(self):
         r2_sync.lock()
         self.write_release()

@@ -64,7 +64,7 @@ weekly issue was due. The addresses requested, their order, the pauses and the U
 
 Results on held material and on read-only R2 data, 2026-12-24:
 
-- 56 offline tests pass. They include a stop during batch submission, a lost batch id, a stop in the
+- 58 offline tests pass. They include a stop during batch submission, a lost batch id, a stop in the
   middle of synchronous classification, two runs at the same moment and a stale local state.
 - `reconcile` proposes no change to the production manifest and archive.
 - The release check passes the 1.11.0 candidate as of 30 October. As of 24 December it withholds it,
@@ -73,8 +73,18 @@ Results on held material and on read-only R2 data, 2026-12-24:
 
 ## Recovery runs so far, 2026-12-24
 
-The recovery is at step 7 of the sequence below. The corrected candidate is `51548453632-1` (next section). It
-is reviewed and waits for the maintainer's approval. Nothing is published. `GAZETTE_SCHEDULE` is absent.
+The recovery is at step 7 of the sequence below. The maintainer approved the publication of the corrected
+candidate `51548453632-1` (next section). The first attempt stopped, and nothing is published.
+`GAZETTE_SCHEDULE` is absent.
+
+- **Run 51664551640** (`publish-candidate`, 2026-12-24 20:48 UTC): the release check passed, then the guard in
+  `r2_sync.py publish` stopped the run before any public write. The guard compares the date of the last
+  notice (17 December) with the date of the last PDF in R2 (22 December). The issues of 18, 21 and 22
+  December are parsed and have no notice, so the dates differ although no issue is missing. Public files
+  and dated copies are unchanged.
+- **Guard corrected** (maintainer's decision, 2026-12-25): for each PDF dated after the last notice, the guard
+  reads the PDF from R2 and counts its vacancy numbers. A number, or a PDF that cannot be read, stops the
+  publication. It does not use the parse log, which a bad build can change. The row count check is as before.
 
 - **Run 51523922808** (`full_reparse`): 51 PDFs, 27.1 MB, all seven missing weekly issues. All 2,081 PDFs
   were parsed again (179,458 rows). State is saved. It stopped at validation: `VN-0774458` has an agency
