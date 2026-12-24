@@ -28,6 +28,8 @@ Read `docs/status.md` first for the current state and open decisions. Then, as n
 - The workflow runs the code on `main`. A Git push of pipeline code therefore reaches the
   public at the next weekly run, if the workflow is enabled and `GAZETTE_SCHEDULE` is `on`.
 - A parser change reaches old rows only through a run with `full_reparse`.
+- `contact_check.py` must stay independent of `redaction.py`: no shared pattern, word list or import.
+  A correction from the redaction to a later step needs only a run with `rebuild-candidate`.
 - A classification is paid for. Do not remove `job_family_batches.json` or the input hashes.
 - Access-policy changes to `01_download.py` (robots.txt, refusal rules, request and size limits) are
   deferred by the maintainer (2026-12-24). Do not add them without a new decision.

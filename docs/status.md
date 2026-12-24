@@ -64,7 +64,7 @@ weekly issue was due. The addresses requested, their order, the pauses and the U
 
 Results on held material and on read-only R2 data, 2026-12-24:
 
-- 48 offline tests pass. They include a stop during batch submission, a lost batch id, a stop in the
+- 56 offline tests pass. They include a stop during batch submission, a lost batch id, a stop in the
   middle of synchronous classification, two runs at the same moment and a stale local state.
 - `reconcile` proposes no change to the production manifest and archive.
 - The release check passes the 1.11.0 candidate as of 30 October. As of 24 December it withholds it,
@@ -73,8 +73,8 @@ Results on held material and on read-only R2 data, 2026-12-24:
 
 ## Recovery runs so far, 2026-12-24
 
-The recovery is at step 5 of the sequence below. No candidate is stored, nothing is published and no
-classification is paid for yet. `GAZETTE_SCHEDULE` is absent.
+The recovery is at step 6 of the sequence below: a corrected candidate must replace `51537829248-1` (next
+section). Nothing is published. `GAZETTE_SCHEDULE` is absent.
 
 - **Run 51523922808** (`full_reparse`): 51 PDFs, 27.1 MB, all seven missing weekly issues. All 2,081 PDFs
   were parsed again (179,458 rows). State is saved. It stopped at validation: `VN-0774458` has an agency
@@ -82,9 +82,43 @@ classification is paid for yet. `GAZETTE_SCHEDULE` is absent.
 - **Run 51534314021**: stopped at the download. Only 23 and 24 December were left, and the host answered
   403 for them. The downloader stopped too strictly in that case. That is corrected.
 - A test on scratch copies gives 91,576 notices, 1,191 new, none lost, and 1,191 paid classifications.
+- **Run 51537829248**: succeeded. No PDF was downloaded and none parsed again. 1,191 notices were
+  classified in one batch, with no error. The candidate has 91,576 notices, 1,191 new, none lost.
 
-Do not use `full_reparse` again: the parsed state is complete. The lock works against real R2. The batch
-submission is not tested against the real service.
+Requests to the APSC host, calculated from the code: about 365 HEAD and 51 GET in the three runs.
+
+Coverage of the candidate:
+
+- The last notice is of 17 December. The issues of 18, 21 and 22 December are held and have no notice.
+- 23 and 24 December answered 403. They are unresolved, not confirmed absences, and are in
+  `unresolved_gazette_dates`. Local manifests show gaps every Christmas, but on different dates.
+
+## Second redaction correction, 2026-12-24
+
+The maintainer did not approve candidate `51537829248-1`: the review found contact details in it. Keep
+it unchanged in private R2 as provenance. **Do not publish it.** The replacement stays version 1.11.0.
+
+- **Found:** 203 older notices (2020 to 2026) had a contact detail left in the text: 197 numbers and 21 names. Most are a
+  number of eight digits without an area code after the officer's name. The others are numbers with a digit
+  or bracket too few or too many. Most of the names are of a second officer after "or" or "and". All are in the
+  public 1.10.0 too. No new notice had one.
+- **Why the check passed:** validation check 11 looked for the same number formats as the redaction.
+  It could only show that the redaction ran. Its pass on the first candidate was not evidence of completeness.
+- **Corrected:** `redaction.py`, method `2026-12-v3`.
+- **Independent check:** `contact_check.py`, validation check 12. It parses all groups of digits and reads
+  the words around them. It shares no pattern or word list with `redaction.py`. It runs in step 07 and step 10,
+  and a finding withholds the release. It reports 199 notices of the first candidate and none of the corrected text.
+- **Full rebuild on scratch copies of the R2 state:** 91,576 notices. Only `description`, `description_clean`
+  and `duties_text` differ from the first candidate. No notice needs a paid classification.
+
+The mode `rebuild-candidate` makes the new candidate from the saved state:
+
+    gh workflow run update_dataset.yml --ref main -f mode=rebuild-candidate
+
+It sends no request to an agency, parses no PDF, gets no Anthropic key and stops if a notice needs a
+paid classification. It writes only the lock and the new candidate to private R2.
+
+Do not use `full_reparse` again for the recovery: the parsed state is complete.
 
 ## Expected load of the recovery run
 

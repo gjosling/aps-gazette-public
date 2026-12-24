@@ -37,7 +37,12 @@ Counts compare the offline candidate with the 30 October 2026 build of 1.10.0 (9
 - **Added (metadata only):** `schema_version`, `redaction_method_version` and
   `corpus_min_gazette_date`, in the parquet and `.meta.json`. No column is added or removed.
 - **Unchanged:** rows, order, `vacancy_no`, `first_gazetted_date`, column names and types.
-- **Pipeline:** a build fails if a contact detail is left (validation check 11). Regression
+- **Fixed (privacy), second part:** the counts above are from the first redaction for 1.11.0
+  (`2026-12-v2`). It left contact details in 203 more notices, mostly telephone numbers without an
+  area code and the name of a second contact officer. They are replaced too (`2026-12-v3`). No build
+  with the first redaction was published.
+- **Pipeline:** a build fails if a contact detail is found. Validation check 11 looks for the
+  same formats as the redaction. Check 12 (`contact_check.py`) is independent of it. Regression
   tests are in `tests/`.
 - **Added:** `unresolved_gazette_dates` in the metadata. It lists dates whose retrieval failed, so an
   issue may exist for them.

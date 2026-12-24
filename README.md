@@ -68,7 +68,7 @@ The release parquet is written to `data/release/`. Step 08 requires an `ANTHROPI
 ## Repository structure
 
 ```
-pipeline/    Pipeline scripts (01–10), r2_sync.py (production state) and notify.py
+pipeline/    Pipeline scripts (01–10), r2_sync.py (production state), contact_check.py (independent check of the redaction) and notify.py
 data/        Agency crosswalk and job family overrides (committed); intermediate
              and release parquet files are generated locally and excluded from git
 docs/        Data dictionary, changelog, release contract
@@ -171,6 +171,7 @@ The workflow `.github/workflows/update_dataset.yml` is the only process that acq
 |------|--------------|
 | `weekly` | All steps. Publishes without an approval if every check passes. The Friday schedule uses it |
 | `candidate` | All steps up to the check, then stores the build in private R2. Publishes nothing |
+| `rebuild-candidate` | Builds a new private candidate from the saved state only: no request to the source, no PDF parsing, no paid classification. For a correction of the redaction or of a later step |
 | `publish-candidate` | Checks a stored candidate again and publishes that file |
 
 - **Scheduling gate:** a scheduled run does nothing unless the repository variable `GAZETTE_SCHEDULE` is `on`.

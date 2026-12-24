@@ -351,22 +351,32 @@ The 2020 Hearing Australia row (a Commonwealth company, previously null) is now 
 
 The Position Contact section of a notice is never extracted. Some notices also print
 contact details in the body or, after an extraction fault, in another field. From 1.11.0
-`pipeline/redaction.py` (method `2026-12-v2`) covers every text column:
+`pipeline/redaction.py` (method `2026-12-v3`) covers every text column:
 
 - Email addresses become `[email redacted]`, telephone numbers `[phone redacted]`, and
   names of contact officers `[name redacted]`.
 - In a structured field, a value that is only a contact detail becomes null.
 - A contact officer name is two or more capitalised words, none of them in
   `pipeline/redaction_nonname_words.txt`, that directly follow a contact phrase or are
-  directly joined to a redacted number or address. Team names stay.
+  directly joined to a redacted number or address. A second officer after "or" or "and" is
+  included. Team names stay.
+- In free text, eight digits written as `9999 9999` are a telephone number, unless they are two
+  years, a time, or follow a label such as "position" or "meeting ID".
 
 Known limits: a first name alone, a surname that is also a listed ordinary word (for
 example "Citizen"), and a name with no contact phrase or contact detail beside it are not
 removed. A place name of two words beside a number can be removed by mistake.
 
 Releases up to 1.10.0 used a narrower method. It missed most names in the form "contact
-<name> on <number>", some number formats, and all structured fields. A release build now
-fails if `validation.py` check 11 finds a contact detail.
+<name> on <number>", some number formats, and all structured fields.
+
+Two checks can stop a release. Check 11 in `validation.py` looks for the same formats as the
+redaction, so it shows that the redaction ran, not that it is complete. Check 12
+(`contact_check.py`) is independent: it reads every group of digits, asks if the numbering plan
+allows it, and decides from the words around it. It also looks for a two-word name beside a
+redacted detail, with the vocabulary of the release instead of a word list. Neither check finds
+numbers of fewer than eight digits, such as extensions, or a name without a redacted detail
+beside it. Codes to join a meeting are kept, because they identify no person.
 
 ### Printed, normalised and inferred columns
 
