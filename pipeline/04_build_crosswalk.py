@@ -822,6 +822,10 @@ ALLOWED_DIVISION_MISMATCH = {
     ("Australian Centre for Disease Control", "Department of Health and Aged Care"),
     ("Australian Submarine Agency", "Department of Defence"),
     ("Australian Naval Nuclear Power Safety Regulator", "Department of Defence"),
+    # 1 notice: VN-0774458, 2026-11-16. The gazette prints the regulator as the
+    # agency and the Submarine Agency as the division. The job is a nuclear
+    # regulation role, so the printed agency is correct.
+    ("Australian Naval Nuclear Power Safety Regulator", "Australian Submarine Agency"),
     # Prefix-match false positive of THIS CHECK, not an attribution issue:
     # 2 IHACPA rows (VN-0735741, VN-0735755, gazette 2024-02-08) whose *internal*
     # division is literally named "Independent Hospital Pricing Authority Division"
