@@ -11,8 +11,9 @@ production architecture are in `CLAUDE.md`.
 - 91,576 notices to 2026-12-17. Unresolved: 23 and 24 December, also in the metadata.
 - The new dated copy is `snapshots/aps_gazette_vacancies-20261224.*`. The 44 older dated files are unchanged.
   They still have the contact details that 1.11.0 removes: `docs/proposal-snapshot-correction.md`.
-- The workflow is enabled. `GAZETTE_SCHEDULE` is absent, so scheduled runs do nothing. Step 9 of the
-  recovery sequence waits for the maintainer's approval.
+- The workflow is enabled. The maintainer approved `GAZETTE_SCHEDULE` = `on`, with the first run on Friday
+  2027-01-01 (step 10). Set it from 2026-12-26: scheduled runs start up to 12 hours after 01:00 UTC, so
+  a run of 25 December could still start late. Check it with `gh variable list`.
 
 ## Production state before the recovery
 
@@ -84,7 +85,7 @@ Results on held material and on read-only R2 data, 2026-12-24:
 
 ## Recovery runs so far, 2026-12-24
 
-Steps 1 to 8 of the sequence below are complete. The published candidate is `51548453632-1` (next section).
+Steps 1 to 8 of the sequence below are complete, and step 9 is approved. The published candidate is `51548453632-1` (next section).
 
 - **Run 51664551640** (`publish-candidate`, 2026-12-24 20:48 UTC): the release check passed, then the guard in
   `r2_sync.py publish` stopped the run before any public write. The guard compares the date of the last
