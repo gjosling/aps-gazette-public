@@ -1,19 +1,22 @@
 # Status and handover
 
-Date: 2026-12-25. Update this file at the end of each maintenance session. The rules on the
+Date: 2026-12-26. Update this file at the end of each maintenance session. The rules on the
 production architecture are in `CLAUDE.md`.
 
-## Current state, 2026-12-25
+## Current state, 2026-12-26
 
 **Version 1.11.0 is public.** Run 51666037740 published candidate `51548453632-1` on 2026-12-24 21:02 UTC.
 
 - The public parquet, CSV and `.meta.json` have the same SHA-256 as the candidate. Parquet: `071f67cf6f03...`.
 - 91,576 notices to 2026-12-17. Unresolved: 23 and 24 December, also in the metadata.
-- The new dated copy is `snapshots/aps_gazette_vacancies-20261224.*`. The 44 older dated files are unchanged.
-  They still have the contact details that 1.11.0 removes: `docs/proposal-snapshot-correction.md`.
-- The workflow is enabled. The maintainer approved `GAZETTE_SCHEDULE` = `on`, with the first run on Friday
-  2027-01-01 (step 10). Set it from 2026-12-26: scheduled runs start up to 12 hours after 01:00 UTC, so
-  a run of 25 December could still start late. Check it with `gh variable list`.
+- The new dated copy is `snapshots/aps_gazette_vacancies-20261224.*`. It needs no correction.
+- The workflow is enabled and `GAZETTE_SCHEDULE` is `on` since 2026-12-26, approved by the maintainer. The first
+  weekly run is due on Friday 2027-01-01 (step 10). Scheduled runs start up to 12 hours after 01:00 UTC.
+- **The 22 older dated copies are corrected**, approved by the maintainer on 2026-12-26. Runs 51842730759 and
+  51843495102 published the `-r1` copies. Runs 51853405354 and 51853532132 deleted the public originals.
+  The originals are in private R2 under `withdrawn/public-snapshots/`. Do not delete them. A separate comparison found equal
+  rows and equal non-text columns in all 22. Details: `docs/proposal-snapshot-correction.md`.
+- **Next:** watch the weekly run of 2027-01-01.
 
 ## Production state before the recovery
 
@@ -76,7 +79,7 @@ weekly issue was due. The addresses requested, their order, the pauses and the U
 
 Results on held material and on read-only R2 data, 2026-12-24:
 
-- 58 offline tests pass. They include a stop during batch submission, a lost batch id, a stop in the
+- 69 offline tests pass. They include a stop during batch submission, a lost batch id, a stop in the
   middle of synchronous classification, two runs at the same moment and a stale local state.
 - `reconcile` proposes no change to the production manifest and archive.
 - The release check passes the 1.11.0 candidate as of 30 October. As of 24 December it withholds it,
@@ -85,7 +88,7 @@ Results on held material and on read-only R2 data, 2026-12-24:
 
 ## Recovery runs so far, 2026-12-24
 
-Steps 1 to 8 of the sequence below are complete, and step 9 is approved. The published candidate is `51548453632-1` (next section).
+Steps 1 to 9 of the sequence below are complete. The published candidate is `51548453632-1` (next section).
 
 - **Run 51664551640** (`publish-candidate`, 2026-12-24 20:48 UTC): the release check passed, then the guard in
   `r2_sync.py publish` stopped the run before any public write. The guard compares the date of the last
@@ -190,7 +193,6 @@ is in private R2 under `snapshots/*-20261030.*`. The public release changes only
   refusal, `Retry-After`, limits on requests and file size, a record of each response. Not a condition for the
   recovery. No `robots.txt` request was sent.
 - **foiserver** starts and monitors the workflow: `docs/proposal-foiserver-trigger.md`.
-- **Snapshots:** `docs/proposal-snapshot-correction.md`.
 - **98 notices** were classified when their description was lost or cut. The recovery keeps those labels.
   Classifying them again would cost 98 calls.
 - **`salary_basis`** column for 42 rows with hourly or daily rates.
@@ -201,8 +203,8 @@ is in private R2 under `snapshots/*-20261030.*`. The public release changes only
 ## Decisions on record, 2026-12-24
 
 No local acquisition or processing for production. No weekly approval by a person. Offline repairs
-approved. `robots.txt` request and access-policy changes withdrawn. foiserver and snapshot correction
-agreed in principle, not to be started yet.
+approved. `robots.txt` request and access-policy changes withdrawn. foiserver agreed
+in principle, not to be started yet. Snapshot correction: approved and done on 2026-12-26.
 
 ## Findings that need no change
 

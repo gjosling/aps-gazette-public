@@ -13,6 +13,15 @@ dataset-version bump.
 - **2026-07-06** — Build-time validation suite added; releases can no longer
   publish with failing checks.
 
+- **2026-12-26** — Corrected the 22 dated copies of 2026-07-06 to 2026-10-30 (versions 1.3.0 to
+  1.10.0). The earlier redaction left contact details in them. Each has a corrected copy,
+  `snapshots/aps_gazette_vacancies-YYYYMMDD-r1.parquet`, with its own `.meta.json` and SHA-256.
+  The original parquets are withdrawn from public access. Their `.meta.json` files stay, with
+  `status` = `withdrawn` and the name of the corrected copy. Only text columns changed, in about 4,850 to
+  5,030 descriptions per copy. Rows, `vacancy_no`, dates and all other columns are equal. The copies keep their
+  `dataset_version` and do not have the parser and salary corrections of 1.11.0. **If you hold an
+  original, replace it with the corrected copy or with 1.11.0.**
+
 ## 1.11.0
 
 The publication date is the first `build_timestamp_utc` with this version.

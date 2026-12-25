@@ -53,7 +53,9 @@ for the version history.
 
 Because Cloudflare R2 has no object versioning, a dated copy of each published
 release is kept at `snapshots/aps_gazette_vacancies-YYYYMMDD.parquet` (and a matching
-`.meta.json`). Snapshots are kept indefinitely. They begin in July 2026 — earlier
+`.meta.json`). Snapshots are kept indefinitely, with one
+exception: the 22 copies of 2026-07-06 to 2026-10-30 had contact details in the text. They are
+withdrawn and replaced by corrected copies with the ending `-r1`. Snapshots begin in July 2026 — earlier
 published versions were not archived and are not recoverable.
 
 ---

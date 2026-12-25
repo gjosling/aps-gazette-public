@@ -15,7 +15,7 @@ The release dataset is available in two formats:
 
 See [`docs/data_dictionary.md`](docs/data_dictionary.md) for column descriptions and known limitations.
 
-Each published release also embeds build metadata (dataset version, build timestamp, git SHA, tool versions) in the parquet and the sidecar JSON. A dated snapshot of every release is kept indefinitely under `snapshots/` — dated copies begin July 2026.
+Each published release also embeds build metadata (dataset version, build timestamp, git SHA, tool versions) in the parquet and the sidecar JSON. A dated snapshot of every release is kept indefinitely under `snapshots/`. Dated copies begin in July 2026. The 22 copies before version 1.11.0 are replaced by corrected copies with the ending `-r1`, because the originals had contact details in the text.
 
 This dataset records vacancy advertisements published in the APS Gazette. It represents agency hiring activity (positions advertised for recruitment) not workforce composition. Vacancy volumes and proportions reflect a combination of workforce growth, turnover replacement, and recruitment channel choices. They should not be interpreted as a proxy for agency staffing levels or workforce structure. For current APS workforce composition, see the [APSED headcount dataset](https://github.com/gjosling/apsed-public). 
 
@@ -180,7 +180,7 @@ The workflow `.github/workflows/update_dataset.yml` is the only process that acq
 - **Withheld releases:** if a build step, `validation.py` or `10_check_release.py` fails, the last public release stays and the next run continues.
 - **Messages:** `notify.py` names the part that failed (acquisition, processing, candidate generation or publication) in the job summary, and in Slack if the optional secret `SLACK_WEBHOOK_URL` is set.
 
-`r2_sync.py status` shows the lock, state, candidates and public release from any computer. Dated copies of the state and of each published release are kept under `snapshots/`. The sync never deletes.
+`r2_sync.py status` shows the lock, state, candidates and public release from any computer. Dated copies of the state and of each published release are kept under `snapshots/`. The sync never deletes. Only the manual workflow `correct_snapshots.yml` does, for the public copies before 1.11.0.
 
 CI requires eight repository secrets: `R2_ACCOUNT_ID` (shared), `R2_PRIVATE_ACCESS_KEY_ID`, `R2_PRIVATE_SECRET_ACCESS_KEY`, `R2_PRIVATE_BUCKET` (pipeline state, PDF archive, and job family classifications), `R2_PUBLIC_ACCESS_KEY_ID`, `R2_PUBLIC_SECRET_ACCESS_KEY`, `R2_PUBLIC_BUCKET` (release files), and `ANTHROPIC_API_KEY` (job family classification via Claude).
 

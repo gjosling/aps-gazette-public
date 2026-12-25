@@ -10,9 +10,15 @@ files, not the working files under `data/`. Column definitions, redaction and no
 |------|---------|---------|
 | Latest release | `https://data.foiforest.org/gazette/aps_gazette_vacancies.parquet`, `.csv.gz`, `.meta.json` | Replaced by each build |
 | Dated copy | R2 key `snapshots/aps_gazette_vacancies-YYYYMMDD.parquet` and `.meta.json` in the public bucket | Fixed after its UTC day ends |
+| Corrected copy | `snapshots/aps_gazette_vacancies-YYYYMMDD-r1.parquet` and `.meta.json`, for the 22 copies of 2026-07-06 to 2026-10-30 | Fixed |
 
 A new release appears only after automated checks pass. If they fail, the last one stays.
 The dated copy is the one to import and cite. The date is the UTC build day.
+
+The original parquets of those 22 copies were withdrawn on 2026-12-26, because they had contact
+details in the text. Their `.meta.json` files stay, with `status` = `withdrawn` and `replaced_by`. The
+`.meta.json` of a corrected copy has `redaction_revision` and `original_sha256`. It has the same
+rows and identifiers as the original, and only text columns differ.
 
 ## What identifies a release
 
