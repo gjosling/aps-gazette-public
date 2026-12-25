@@ -196,7 +196,8 @@ is in private R2 under `snapshots/*-20261030.*`. The public release changes only
 - **98 notices** were classified when their description was lost or cut. The recovery keeps those labels.
   Classifying them again would cost 98 calls.
 - **`salary_basis`** column for 42 rows with hourly or daily rates.
-- **Agency names:** 16 names (2,741 notices) differ from the organisations register.
+- **Agency names:** the crosswalk to the organisations register exists since 2026-12-26: `docs/agor-crosswalk.md`. It is
+  interim, until the planned shared table of agency identities replaces it. Three names (772 notices) stay unresolved for the shared table.
 - **Old repository:** `aps-gazette` has code that writes PDFs to R2 with its own credentials. Remove its
   credentials if nobody uses it.
 

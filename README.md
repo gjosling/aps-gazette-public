@@ -106,7 +106,7 @@ The older PDF format is substantially different (combined gazette covering vacan
 
 ## Agency normalisation
 
-Agency names in the gazette reflect whatever name the agency was using at the time of publication. The crosswalk (`data/agency_crosswalk.csv`) maps every observed name to a normalised current name, handling department renames, machinery-of-government mergers and splits, and minor variations.
+Agency names in the gazette reflect whatever name the agency was using at the time of publication. The crosswalk (`data/agency_crosswalk.csv`) maps every observed name to a normalised current name, handling department renames, machinery-of-government mergers and splits, and minor variations. To join agencies to the Australian Government Organisations Register, see [docs/agor-crosswalk.md](docs/agor-crosswalk.md).
 
 The crosswalk is maintained manually. When new agency names appear in the gazette (typically after a machinery-of-government change), I update the mapping rules in `04_build_crosswalk.py` and regenerate the CSV.
 
