@@ -27,7 +27,8 @@ Order in a run (.github/workflows/update_dataset.yml):
 Read-only from any computer: pull, previous, fetch-candidate, status, and --dry-run.
 hash-pdfs is local only and never touches R2.
 
-SAFETY: this script never deletes anything from R2.
+SAFETY: this script never deletes anything from R2. Only correct_snapshots.py does, for the
+dated public copies from the earlier redaction.
 
 Dated copies of the state (private) and of each published release (public) are kept under
 snapshots/<name>-YYYYMMDD.<ext>. A second run on the same UTC day overwrites that day's.
@@ -621,8 +622,10 @@ def _snapshot_watermark(s3, bucket: str, window: int = SNAPSHOT_WINDOW) -> tuple
 
     Returns (None, []) when no snapshot sidecars exist yet (first ever publish).
     """
+    # Not the corrected copies (-r1): they repeat the row_count of the copy they replace, and
+    # would take its place in the window.
     keys = sorted(k for k in _list_keys(s3, bucket, "snapshots/aps_gazette_vacancies-")
-                  if k.endswith(".meta.json"))
+                  if re.search(r"-\d{8}\.meta\.json$", k))
     entries = []
     for key in keys[-window:]:
         try:

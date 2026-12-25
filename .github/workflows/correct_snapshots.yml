@@ -1,0 +1,65 @@
+name: Correct dated copies
+
+# Manual only. Redacts again the dated public copies of releases before 1.11.0.
+# docs/proposal-snapshot-correction.md has the procedure, pipeline/correct_snapshots.py the rules.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check: write nothing. publish: save the originals privately and publish corrected copies, remove nothing. withdraw: remove the public originals"
+        type: choice
+        options: [check, publish, withdraw]
+        default: check
+      date:
+        description: "One copy only, as YYYYMMDD. Empty: all"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# The same group as update_dataset.yml, so that the two never run together.
+concurrency:
+  group: aps-gazette-production
+  cancel-in-progress: false
+
+jobs:
+  correct:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350        # shorter than the 6 hours of the production lock
+
+    env:
+      MODE:                        ${{ inputs.mode }}
+      DATE:                        ${{ inputs.date }}
+      R2_ACCOUNT_ID:               ${{ secrets.R2_ACCOUNT_ID }}
+      R2_PRIVATE_ACCESS_KEY_ID:    ${{ secrets.R2_PRIVATE_ACCESS_KEY_ID }}
+      R2_PRIVATE_SECRET_ACCESS_KEY: ${{ secrets.R2_PRIVATE_SECRET_ACCESS_KEY }}
+      R2_PRIVATE_BUCKET:           ${{ secrets.R2_PRIVATE_BUCKET }}
+      R2_PUBLIC_ACCESS_KEY_ID:     ${{ secrets.R2_PUBLIC_ACCESS_KEY_ID }}
+      R2_PUBLIC_SECRET_ACCESS_KEY: ${{ secrets.R2_PUBLIC_SECRET_ACCESS_KEY }}
+      R2_PUBLIC_BUCKET:            ${{ secrets.R2_PUBLIC_BUCKET }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y poppler-utils
+          uv sync
+          uv run python -m unittest discover -s tests
+
+      - name: Take the production lock
+        id: lock
+        if: env.MODE != 'check'
+        run: uv run python pipeline/r2_sync.py lock
+
+      - name: Correct the dated copies
+        run: uv run python pipeline/correct_snapshots.py "$MODE" --date "$DATE"
+
+      - name: Release the production lock
+        if: always() && steps.lock.outcome == 'success'
+        run: uv run python pipeline/r2_sync.py unlock
